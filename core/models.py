@@ -69,6 +69,7 @@ class WiFiHit:
     rssi_dbm: Optional[float] = None
     frame_type: str = ""              # "Beacon", "ProbeResp", "ProbeReq", ...
     remote_id: Optional[dict[str, Any]] = None
+    context: str = "transmitter"      # how the drone MAC appeared: transmitter / BSSID / receiver
 
 
 @dataclass

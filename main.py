@@ -38,7 +38,7 @@ def build_bands(cfg: dict[str, Any]) -> list[BandConfig]:
     bw = float(cfg["rf"].get("hackrf", {}).get("bin_width_hz", 500_000))
     return [BandConfig(name=str(b["name"]), start_mhz=float(b["start_mhz"]), stop_mhz=float(b["stop_mhz"]),
                        bin_width_hz=bw, fhss=bool(b.get("fhss", True)), vtx=bool(b.get("vtx", False)))
-            for b in cfg["rf"]["bands"]]
+            for b in cfg["rf"]["bands"] if b.get("enabled", True)]
 
 
 class App:
@@ -65,6 +65,11 @@ class App:
                                   sound=bool(a.get("sound", True)), repeat_s=float(a.get("repeat_s", 3.0)),
                                   players=a.get("players"))
         self.engine.sinks.append(self.alert)
+        log = cfg.get("logging", {})
+        if log.get("csv", True):
+            from alerts.csv_logger import CSVDetectionLogger
+            d = log.get("directory", "logs")
+            self.engine.listeners.append(CSVDetectionLogger(d if os.path.isabs(d) else os.path.join(ROOT, d)))
 
         self._lock = threading.Lock()
         self.rf_source: Optional[RFSource] = None
@@ -89,7 +94,10 @@ class App:
         live = HackRFLive(self.bands, **hk)
         if self.mode == "hybrid":
             from sources.rf_hybrid import HybridRFSource
-            return HybridRFSource(live, seed=sim.get("seed"))
+            hy = self.cfg["rf"].get("hybrid", {})
+            return HybridRFSource(live, seed=sim.get("seed"),
+                                  sim_floor_dbm=float(sim.get("noise_floor_dbm", -98)),
+                                  relative_power=bool(hy.get("relative_power", True)))
         return live
 
     def _make_wifi(self) -> list[WiFiSource]:
@@ -101,7 +109,8 @@ class App:
             return [WiFiSimulator(seed=self.cfg["rf"].get("simulator", {}).get("seed"))]
         from sources.wifi_live import WiFiLive
         live = WiFiLive(interface=w.get("interface", "wlan0"), channels_24=w.get("channels_24"),
-                        channels_5=w.get("channels_5"), dwell_s=float(w.get("dwell_s", 0.25)))
+                        channels_5=w.get("channels_5"), dwell_s=float(w.get("dwell_s", 0.25)),
+                        auto_monitor=bool(w.get("auto_monitor", True)))
         if self.mode == "hybrid":
             return [live, WiFiSimulator(background=False)]  # live sniffer + injectable intruders
         return [live]
@@ -116,7 +125,9 @@ class App:
                     break
                 self.engine.process_sweep(frame)
         except Exception as exc:  # noqa: BLE001
-            self._error(f"RF source failed: {exc}")
+            self._error(f"RF sensor offline: {exc}")
+            # Don't sit in CALIBRATING forever - carry on with Wi-Fi only.
+            self.engine.rf_enabled = False
 
     def _wifi_loop(self, src: WiFiSource) -> None:
         try:
@@ -125,7 +136,10 @@ class App:
                     break
                 self.engine.process_wifi(pkt, ts)
         except Exception as exc:  # noqa: BLE001
-            self._error(f"Wi-Fi source ({src.name}) failed: {exc}")
+            self._error(f"Wi-Fi sensor offline ({src.name}): {exc}")
+            if not any(t.is_alive() for t in self._threads
+                       if t.name != "rf" and t is not threading.current_thread()):
+                self.engine.wifi_enabled = False
 
     def _error(self, msg: str) -> None:
         self.errors.append(f"{datetime.now():%H:%M:%S} {msg}")
@@ -142,6 +156,8 @@ class App:
             if self.engine.running:
                 return
             self.errors.clear()
+            self.engine.rf_enabled = self.rf_enabled
+            self.engine.wifi_enabled = self.wifi_enabled
             self.engine.start()
             self.rf_source = self._make_rf()
             self.wifi_sources = self._make_wifi()
@@ -193,8 +209,15 @@ class App:
 
     def status(self) -> dict[str, Any]:
         snap = self.engine.snapshot()
+        sensors = []
+        for src in ([self.rf_source] if self.rf_source else []) + self.wifi_sources:
+            try:
+                sensors.append(src.status())
+            except Exception:  # noqa: BLE001
+                pass
+        warnings = [f"{s['source']}: {s['error']}" for s in sensors if s.get("error")]
         snap.update({"mode": self.mode, "muted": self.alert.muted, "injectable": self.injectable,
-                     "errors": list(self.errors)})
+                     "errors": list(self.errors) + warnings, "sensors": sensors})
         return snap
 
     def shutdown(self) -> None:
@@ -225,6 +248,10 @@ def main() -> int:
     ap.add_argument("--no-sound", action="store_true")
     ap.add_argument("--no-dashboard", action="store_true")
     ap.add_argument("--seed", type=int, help="simulator RNG seed")
+    ap.add_argument("--amp", action="store_true", help="turn the HackRF RF amp ON (+~11 dB; see README warning)")
+    ap.add_argument("--hackrf-binary", help="path to hackrf_sweep (or tests/fake_hackrf_sweep.py)")
+    ap.add_argument("--no-auto-monitor", action="store_true",
+                    help="live Wi-Fi: require the interface to already be in monitor mode")
     ap.add_argument("--inject", action="append", default=[], metavar="KIND[@SECONDS]",
                     help=f"sim/hybrid: schedule an injection, e.g. fhss@12 ({', '.join(INJECT_KINDS)})")
     args = ap.parse_args()
@@ -250,6 +277,12 @@ def main() -> int:
         cfg["dashboard"]["enabled"] = False
     if args.seed is not None:
         cfg["rf"].setdefault("simulator", {})["seed"] = args.seed
+    if args.amp:
+        cfg["rf"]["hackrf"]["amp"] = 1
+    if args.hackrf_binary:
+        cfg["rf"]["hackrf"]["binary"] = args.hackrf_binary
+    if args.no_auto_monitor:
+        cfg["wifi"]["auto_monitor"] = False
 
     app = App(cfg)
     dash = None

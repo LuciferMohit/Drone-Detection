@@ -9,6 +9,11 @@ rf:
   bands:
     - { name: "2.4", start_mhz: 2400, stop_mhz: 2485, fhss: true, vtx: false }
     - { name: "5.8", start_mhz: 5725, stop_mhz: 5875, fhss: true, vtx: true }
+    # TBS Crossfire / 900 MHz ExpressLRS.  Off by default: needs a 900 MHz-capable
+    # antenna, and in India the GSM-900 uplink (890-915 MHz) is a frequency-hopping
+    # phone signal that can look like a drone control link - keep stop_mhz <= 890
+    # unless you have tested your site.  India's licence-free band is 865-867 MHz.
+    - { name: "0.9", start_mhz: 850, stop_mhz: 890, fhss: true, vtx: false, enabled: false }
 
   hackrf:                       # used by live + hybrid
     binary: hackrf_sweep
@@ -18,6 +23,7 @@ rf:
     amp: 0                      # -a  (RF amp OFF)
     sweeps_per_burst: 20        # -N  sweeps per band before switching band
     serial: null                # -d  optional HackRF serial number
+    bias_tee: false             # -p 1: power a mast-mounted LNA through the coax (3.3 V!)
 
   baseline:
     calibration_seconds: 8.0
@@ -38,14 +44,20 @@ rf:
     stationary_ratio: 0.3       # bin spiking in >30% of recent sweeps = fixed carrier
 
   vtx:
-    threshold_db: 10.0
+    threshold_db: 4.0           # on the 5-bin moving average of excess over p90
+    smooth_bins: 5              # 5 x 500 kHz = 2.5 MHz averaging window
     min_width_mhz: 10.0
     max_width_mhz: 40.0
     max_flatness_db: 6.0
-    duty_cycle: 0.4
-    window_sweeps: 10
-    min_sweeps: 5
+    duty_cycle: 0.7             # spec said 0.4, but busy 5 GHz Wi-Fi passes 0.4 (see README)
+    window_sweeps: 20
+    min_sweeps: 8
+    max_power_std_db: 2.5       # VTX power is steady sweep-to-sweep; Wi-Fi bursts are not
+    max_width_std_mhz: 2.5      # partially-caught Wi-Fi packets change apparent width
     gap_bins: 1
+
+  hybrid:
+    relative_power: true        # scale injected drones to your live noise floor
 
   simulator:                    # used by sim + hybrid
     sweep_rate_hz: 10           # sweeps per second, per band
@@ -55,9 +67,10 @@ rf:
 
 wifi:
   enabled: true
-  interface: wlan0              # must already be in monitor mode for `live`
+  interface: wlan0
+  auto_monitor: true            # live: switch wlan0 to monitor mode, restore normal Wi-Fi on exit
   hybrid_source: sim            # hybrid mode Wi-Fi: "sim" (no root) or "live" (sniffer + injectable sim)
-  channels_24: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  channels_24: [1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13]   # 1/6/11 scanned first
   channels_5: [36, 40, 44, 48, 149, 153, 157, 161, 165]
   dwell_s: 0.25
   extra_ouis: {}                # e.g. {"aa:bb:cc": "MyVendor"}
@@ -77,5 +90,9 @@ dashboard:
   enabled: true
   host: 127.0.0.1
   port: 8080
+
+logging:
+  csv: true                     # logs/detections_YYYY-MM-DD.csv
+  directory: logs
 
 status_interval_s: 5.0          # terminal status line period

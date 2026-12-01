@@ -89,7 +89,10 @@ class SweepParser:
         centers_mhz = (hz_low + (np.arange(vals.size) + 0.5) * bin_w) / 1e6
         idx = np.floor((centers_mhz - self.band.start_mhz) / self.band.bin_width_mhz).astype(int)
         ok = (idx >= 0) & (idx < self.band.num_bins)
-        self._powers[idx[ok]] = vals[ok]
+        # hackrf_sweep may pick a bin width other than requested (e.g. 454.5 kHz
+        # for -w 500000), so several input bins can land in one grid bin: keep
+        # the strongest so a narrow hop is never overwritten by a noise bin.
+        np.fmax.at(self._powers, idx[ok], vals[ok])
         return done
 
     def flush(self) -> Optional[SweepFrame]:

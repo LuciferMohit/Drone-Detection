@@ -45,6 +45,7 @@ font-weight:800;letter-spacing:.04em;transition:background .2s;margin-bottom:14p
 #banner.CLEAR{background:var(--green);color:#04150c}
 #banner.CAL{background:var(--amber);color:#1d1300}
 #banner.STOP{background:#2a2f38;color:var(--mute)}
+#banner.OFF{background:#2a2f38;color:#ffb3b5;border:2px dashed var(--red)}
 #banner.ALERT{background:var(--red);color:#fff;animation:pulse 1s infinite}
 @keyframes pulse{50%{filter:brightness(1.25)}}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
@@ -68,10 +69,15 @@ td.src{font-weight:700}
 .bar i{display:block;height:100%;background:var(--amber)}
 #log{font:12px ui-monospace,monospace;max-height:200px;overflow:auto;color:var(--mute)}
 #log div.d{color:#ffb3b5}
+#warn{background:#3a1416;border:1px solid var(--red);color:#ffb3b5;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px}
+#warn div+div{margin-top:4px}
+.sens{display:flex;gap:18px;flex-wrap:wrap;color:var(--mute);font-size:12px}
+.sens b{color:var(--fg);font-weight:600}
 </style></head><body><main>
 <header><h1>Dual-Sensor Drone Detector</h1>
 <div class="meta">mode <b id="mode">-</b> · RF frames <b id="rf">-</b> · Wi-Fi pkts <b id="wf">-</b></div></header>
 <div id="banner" class="STOP">CONNECTING…</div>
+<div id="warn" hidden></div>
 <div class="row">
 <button class="primary" onclick="post('start')">START</button>
 <button onclick="post('stop')">STOP</button>
@@ -89,13 +95,14 @@ td.src{font-weight:700}
 <thead><tr><th>Source</th><th>Type</th><th>Freq / Channel</th><th>RSSI</th><th>Last seen</th><th>Hits</th></tr></thead>
 <tbody id="det"></tbody></table></div></section>
 <section id="calsec"><h2>RF baseline calibration</h2><div class="cal" id="cal"></div></section>
+<section><h2>Sensors</h2><div class="sens" id="sens"></div></section>
 <section><h2>Event log</h2><div id="log"></div></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function post(p){try{await fetch('/api/'+p,{method:'POST'});poll()}catch(e){}}
-function cls(s){return s.startsWith('DRONE')?'ALERT':s.startsWith('CLEAR')?'CLEAR':s.startsWith('CALIB')?'CAL':'STOP'}
+function cls(s){return s.startsWith('SENSORS')?'OFF':s.startsWith('DRONE')?'ALERT':s.startsWith('CLEAR')?'CLEAR':s.startsWith('CALIB')?'CAL':'STOP'}
 async function poll(){
  let s;try{s=await (await fetch('/api/status')).json()}catch(e){$('banner').className='STOP';$('banner').textContent='DISCONNECTED';return}
  $('banner').className=cls(s.state);$('banner').textContent=s.state;
@@ -109,6 +116,14 @@ async function poll(){
    :'<tr><td colspan="6" class="empty">No drones detected</td></tr>';
  const c=Object.entries(s.calibration||{});$('calsec').hidden=!c.length;
  $('cal').innerHTML=c.map(([b,p])=>`<div>${esc(b)} GHz · ${p>=1?'calibrated':Math.round(p*100)+'%'}<div class="bar"><i style="width:${p*100}%"></i></div></div>`).join('');
+ const w=s.errors||[];$('warn').hidden=!w.length;$('warn').innerHTML=w.map(e=>`<div>⚠ ${esc(e)}</div>`).join('');
+ $('sens').innerHTML=(s.sensors||[]).map(x=>{const kv=[];
+   if(x.channel!=null)kv.push('ch '+x.channel);if(x.captured!=null)kv.push(x.captured+' pkts');
+   if(x.dropped)kv.push(x.dropped+' dropped');if(x.pruned&&x.pruned.length)kv.push('pruned '+x.pruned.join(','));
+   if(x.amp!=null)kv.push('amp '+(x.amp?'ON':'off')+' · LNA '+x.lna+' · VGA '+x.vga);if(x.bursts!=null)kv.push(x.bursts+' bursts');
+   if(x.live_floor_db)kv.push('floor '+Object.entries(x.live_floor_db).map(([k,v])=>k+':'+v).join(' '));
+   if(x.injected&&x.injected.length)kv.push('injected: '+x.injected.map(i=>i.label).join(', '));
+   return `<div><b>${esc(x.source)}</b> ${esc(kv.join(' · ')||'running')}</div>`}).join('')||'—';
  $('log').innerHTML=(s.history||[]).map(h=>`<div class="${h.event==='DETECTED'?'d':''}">${new Date(h.t*1000).toLocaleTimeString()} ${esc(h.event)} [${esc(h.source)}] ${esc(h.type)} @ ${esc(h.freq)}</div>`).join('');
 }
 setInterval(poll,500);poll();

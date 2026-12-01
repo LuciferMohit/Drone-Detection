@@ -167,7 +167,9 @@ def test_scenario4_vtx_and_tello_detected_immediately(seed):
     vtx = [d for d in h.sink.detections if d.key.startswith("RF:VTX:5.8")]
     tello = [d for d in h.sink.detections if d.source == "Wi-Fi"]
     assert len(vtx) == 1, [d.key for d in h.sink.detections]
-    assert vtx[0].first_seen - t_inject <= 1.5
+    # VTX must fill >70% of a 20-sweep window (Wi-Fi rejection) = 15 sweeps of
+    # the 5.8 band; at the simulator's 10 sweeps/s/band that is ~1.5 s.
+    assert vtx[0].first_seen - t_inject <= 2.0
     assert "5800" in vtx[0].freq_label
     assert tello and tello[0].first_seen - t_inject <= 0.2
     assert tello[0].details["ssid"] == "TELLO-TEST01"

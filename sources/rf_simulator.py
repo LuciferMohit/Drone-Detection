@@ -85,9 +85,13 @@ class VTXEmitter(Emitter):
     width_mhz: float = 20.0
     power_dbm: float = -65.0
     duty: float = 0.95
+    fade_db: float = 0.0          # slow random fading (moving drone), std-dev in dB
     label: str = "5.8 GHz VTX"
+    _fade: float = 0.0
 
     def render(self, freqs, t, rng):
+        if self.fade_db:
+            self._fade = 0.9 * self._fade + rng.normal(0, self.fade_db * 0.436)  # AR(1), stationary std = fade_db
         if rng.random() > self.duty:
             return np.zeros_like(freqs)
         half = self.width_mhz / 2
@@ -95,7 +99,7 @@ class VTXEmitter(Emitter):
         # Flat top with a steep 1 MHz roll-off at the edges.
         shape = np.where(d <= half - 0.5, 1.0, np.exp(-((d - (half - 0.5)) / 0.4) ** 2))
         ripple = rng.normal(0, 0.8, size=freqs.shape)
-        return dbm_to_mw(self.power_dbm + ripple) * shape
+        return dbm_to_mw(self.power_dbm + self._fade + ripple) * shape
 
 
 @dataclass
@@ -122,7 +126,7 @@ class WiFiDistractorEmitter(Emitter):
             p = self.power_dbm + rng.normal(0, 3.0)
             d = np.abs(freqs - c)
             shape = np.where(d <= 9.0, 1.0, np.where(d <= 11.0, 10 ** (-2.0 * (d - 9.0)), 0.0))
-            seg_ids = np.floor((freqs - 2400.0) / 5.0).astype(int)
+            seg_ids = np.floor((freqs - (freqs[0] - 0.25)) / 5.0).astype(int)
             visible = np.zeros_like(freqs, dtype=bool)
             for s in np.unique(seg_ids[shape > 0]):
                 if rng.random() < self.segment_visibility:

@@ -21,6 +21,7 @@ STATE_STOPPED = "STOPPED"
 STATE_CALIBRATING = "CALIBRATING"
 STATE_CLEAR = "CLEAR (SCANNING)"
 STATE_ALERT = "DRONE IN VICINITY!"
+STATE_OFFLINE = "SENSORS OFFLINE"
 
 
 class AlertSinkLike(Protocol):
@@ -142,10 +143,11 @@ class DetectorEngine:
 
     @staticmethod
     def _wifi_to_event(h: WiFiHit) -> DetectionEvent:
-        who = h.ssid or (h.remote_id or {}).get("uas_id") or h.vendor or "drone"
-        typ = f"{who} [{'+'.join(h.vectors)}]"
+        ident = h.ssid or (h.remote_id or {}).get("uas_id") or h.mac
+        typ = f"{h.vendor or 'Wi-Fi drone'} · {ident} [{'+'.join(h.vectors)}]"
         details: dict[str, Any] = {"mac": h.mac, "vendor": h.vendor, "ssid": h.ssid,
-                                   "frame": h.frame_type, "vectors": h.vectors}
+                                   "frame": h.frame_type, "vectors": h.vectors,
+                                   "context": h.context}
         if h.remote_id:
             details["remote_id"] = {k: v for k, v in h.remote_id.items() if k != "messages"}
         return DetectionEvent(
@@ -216,6 +218,8 @@ class DetectorEngine:
                 return STATE_STOPPED
             if self.active:
                 return STATE_ALERT
+            if not self.rf_enabled and not self.wifi_enabled:
+                return STATE_OFFLINE  # never claim "clear" with no working sensor
             if self.rf_enabled and not self.rf.calibrated:
                 return STATE_CALIBRATING
             return STATE_CLEAR

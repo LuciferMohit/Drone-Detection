@@ -29,21 +29,43 @@ from scapy.layers.dot11 import (
 
 from core.models import WiFiHit
 
+# Spec list + additions verified in Prototype 1 (a real Tello was seen on 48:1c:b9).
 DRONE_OUIS: dict[str, str] = {
-    "60:60:1f": "DJI/Ryze",
-    "34:d2:62": "DJI",
-    "48:1c:b9": "DJI",
-    "e4:7a:2c": "DJI",
-    "58:b8:58": "DJI",
+    "60:60:1f": "DJI / Ryze",
+    "34:d2:62": "DJI / Ryze",
+    "48:1c:b9": "DJI / Ryze",
+    "e4:7a:2c": "DJI / Ryze",
+    "58:b8:58": "DJI / Ryze",
+    "04:a8:5a": "DJI / Ryze",
+    "0c:9a:e6": "DJI / Ryze",
+    "4c:43:f6": "DJI / Ryze",
+    "88:29:85": "DJI / Ryze",
+    "8c:58:23": "DJI / Ryze",
     "90:03:b7": "Parrot",
     "00:12:1c": "Parrot",
+    "00:26:7e": "Parrot",
     "a0:14:3d": "Parrot",
+    "90:3a:e6": "Parrot",
+    "3c:22:fb": "Skydio",
     "ec:5b:73": "Autel",
 }
 
-SSID_PATTERN = re.compile(
-    r"^(TELLO-|RMTT-|DJI-|Spark-|Mavic-|Phantom-|Parrot-|ANAFI-|Skydio-|Autel-|FPV-)"
-)
+SSID_VENDORS: dict[str, str] = {
+    "TELLO-": "Ryze Tello",
+    "RMTT-": "Ryze Tello Mini",
+    "DJI-": "DJI",
+    "Spark-": "DJI Spark",
+    "Mavic-": "DJI Mavic",
+    "Phantom-": "DJI Phantom",
+    "Parrot-": "Parrot",
+    "ANAFI-": "Parrot ANAFI",
+    "Skydio-": "Skydio",
+    "Autel-": "Autel",
+    "FPV-": "Generic FPV UAV",
+    "SYMA-": "Syma",
+}
+
+SSID_PATTERN = re.compile("^(" + "|".join(re.escape(k) for k in SSID_VENDORS) + ")")
 
 ASTM_RID_PREFIX = b"\xfa\x0b\xbc\x0d"   # OUI FA:0B:BC + OUI type 0x0D
 
@@ -174,6 +196,25 @@ def _is_locally_administered(mac: str) -> bool:
         return False
 
 
+def normalize_mac(value) -> Optional[str]:
+    """Lower-case unicast MAC, or None for broadcast/multicast/garbage."""
+    if not isinstance(value, str):
+        return None
+    mac = value.lower()
+    if not re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac):
+        return None
+    if int(mac[:2], 16) & 0x01:  # group bit: broadcast / multicast
+        return None
+    return mac
+
+
+def ssid_vendor(ssid: str) -> Optional[str]:
+    for prefix, vendor in SSID_VENDORS.items():
+        if ssid.startswith(prefix):
+            return vendor
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # Classifier
 # --------------------------------------------------------------------------- #
@@ -200,17 +241,20 @@ class WiFiClassifier:
         vectors: list[str] = []
         vendor = None
         matched_mac = None
+        context = None
+        transmitter = normalize_mac(d.addr2)
 
-        # Vector 1: OUI
-        for addr in (d.addr2, d.addr3, d.addr1):
+        # Vector 1: OUI (transmitter first, then BSSID, then receiver)
+        for ctx, raw in (("transmitter", d.addr2), ("BSSID", d.addr3), ("receiver", d.addr1)):
+            addr = normalize_mac(raw)
             if not addr:
                 continue
-            addr = addr.lower()
             v = self.ouis.get(addr[:8])
             if v and not _is_locally_administered(addr):
                 vectors.append("OUI")
                 vendor = v
                 matched_mac = addr
+                context = "transmitter" if addr == transmitter else ctx
                 break
 
         # Vectors 2 & 3: information elements
@@ -241,11 +285,17 @@ class WiFiClassifier:
 
         if ssid and self.ssid_re.match(ssid):
             vectors.append("SSID")
+            vendor = ssid_vendor(ssid) or vendor or "Drone (SSID)"
         if remote_id is not None:
             vectors.append("RemoteID")
+            vendor = vendor or "Remote ID broadcast"
 
         if not vectors:
             return None
+        if "SSID" in vectors or "RemoteID" in vectors:
+            # IE-based vectors always describe the frame's transmitter.
+            matched_mac = transmitter or matched_mac
+            context = "transmitter"
 
         channel = None
         rssi = None
@@ -253,7 +303,10 @@ class WiFiClassifier:
             rt = pkt[RadioTap]
             channel = freq_to_channel(getattr(rt, "ChannelFrequency", None))
             sig = getattr(rt, "dBm_AntSignal", None)
-            rssi = float(sig) if sig is not None else None
+            # RSSI describes whoever *sent* the frame; don't attribute it to a
+            # drone that only appears as the receiver / BSSID.
+            if sig is not None and context == "transmitter":
+                rssi = float(sig)
         if channel is None:
             channel = ds_channel
 
@@ -261,4 +314,5 @@ class WiFiClassifier:
         return WiFiHit(
             timestamp=ts, mac=mac, vectors=vectors, vendor=vendor, ssid=ssid or None,
             channel=channel, rssi_dbm=rssi, frame_type=frame_type, remote_id=remote_id,
+            context=context or "transmitter",
         )

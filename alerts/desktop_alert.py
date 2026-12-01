@@ -10,6 +10,8 @@ buzzer until the vicinity clears; the next intrusion re-arms it.
 from __future__ import annotations
 
 import math
+import os
+import pwd
 import shutil
 import struct
 import subprocess
@@ -54,10 +56,42 @@ def find_player(candidates: list[str]) -> Optional[str]:
     return None
 
 
+def desktop_user() -> Optional[tuple[int, str]]:
+    """The real desktop user when running as root via sudo/pkexec (from Prototype 1)."""
+    try:
+        if os.environ.get("SUDO_USER") and os.environ["SUDO_USER"] != "root":
+            a = pwd.getpwnam(os.environ["SUDO_USER"])
+            return a.pw_uid, a.pw_name
+        if os.environ.get("PKEXEC_UID"):
+            a = pwd.getpwuid(int(os.environ["PKEXEC_UID"]))
+            return a.pw_uid, a.pw_name
+    except (KeyError, ValueError):
+        pass
+    return None
+
+
+def player_command(player: str, wav: str) -> list[str]:
+    """Root has no PipeWire/Pulse session - play as the desktop user instead."""
+    cmd = [player, wav]
+    who = desktop_user()
+    if os.geteuid() == 0 and who and shutil.which("runuser"):
+        uid, name = who
+        rt = f"/run/user/{uid}"
+        cmd = ["runuser", "-u", name, "--", "env", f"XDG_RUNTIME_DIR={rt}",
+               f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus", *cmd]
+    return cmd
+
+
 class DesktopAlert(AlertSink):
     def __init__(self, wav_path: str = "/tmp/drone_alarm.wav", sound: bool = True,
                  repeat_s: float = 3.0, players: Optional[list[str]] = None, console: bool = True):
-        self.wav_path = generate_alarm_wav(wav_path)
+        try:
+            self.wav_path = generate_alarm_wav(wav_path)
+        except PermissionError:
+            # e.g. /tmp/drone_alarm.wav was created by an earlier `sudo` run
+            # (/tmp is sticky, so another user can't overwrite it).
+            root, ext = os.path.splitext(wav_path)
+            self.wav_path = generate_alarm_wav(f"{root}_{os.geteuid()}{ext}")
         self.player = find_player(players or ["pw-play", "paplay", "aplay"]) if sound else None
         self.repeat_s = repeat_s
         self.console = console
@@ -96,7 +130,7 @@ class DesktopAlert(AlertSink):
         if not self._playing.acquire(blocking=False):
             return  # already playing - don't stack
         try:
-            subprocess.run([self.player, self.wav_path], stdout=subprocess.DEVNULL,
+            subprocess.run(player_command(self.player, self.wav_path), stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError):
             pass
