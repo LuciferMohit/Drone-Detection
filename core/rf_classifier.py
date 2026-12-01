@@ -1,0 +1,384 @@
+"""RF spectrum classifier operating on ``SweepFrame`` objects.
+
+Pipeline per band:
+
+1. **Baseline calibration** - for the first ``calibration_seconds`` of a band's
+   sweeps, collect raw power and compute a per-bin median and 90th percentile
+   (p90).  After that, the median tracks slow drift through an exponential
+   moving average (``alpha``) applied only to non-spiking bins; p90 follows as
+   ``median + spread`` where ``spread`` was measured during calibration.
+
+2. **FHSS control-link detector** - narrowband spikes (1-4 contiguous bins)
+   above ``p90 + threshold_db`` are collected in a rolling time window.  If they
+   land on ``>= min_distinct_hops`` centres separated by ``> min_separation_mhz``
+   the band contains a frequency hopper (ELRS, Crossfire, DJI control, ...).
+   Stationary Wi-Fi is suppressed by (a) masking any 20 MHz channel that
+   recently showed a wideband burst and (b) ignoring bins that spike in a large
+   fraction of recent sweeps (fixed carriers / spurs).
+
+3. **Wideband VTX / digital downlink detector** - contiguous blocks 10-40 MHz
+   wide with a flat top, tracked across sweeps; a block whose duty cycle over
+   the last ``window_sweeps`` exceeds ``duty_cycle`` is reported.
+"""
+
+from __future__ import annotations
+
+import warnings
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import numpy as np
+
+from core.models import BandConfig, RFDetection, SweepFrame
+
+
+# --------------------------------------------------------------------------- #
+# Parameters
+# --------------------------------------------------------------------------- #
+@dataclass
+class BaselineParams:
+    calibration_seconds: float = 8.0
+    min_calibration_sweeps: int = 5
+    ema_alpha: float = 0.01
+
+
+@dataclass
+class FHSSParams:
+    threshold_db: float = 12.0
+    min_bins: int = 1
+    max_bins: int = 4
+    window_s: float = 1.5
+    min_distinct_hops: int = 6
+    min_separation_mhz: float = 3.0
+    wideband_min_bins: int = 8          # runs this wide (>= 4 MHz) look like Wi-Fi
+    wifi_channel_width_mhz: float = 20.0
+    wifi_mask_hold_s: float = 0.0       # 0 = mask only within the same sweep
+    stationary_window_sweeps: int = 20
+    stationary_ratio: float = 0.3
+
+
+@dataclass
+class VTXParams:
+    threshold_db: float = 10.0
+    min_width_mhz: float = 10.0
+    max_width_mhz: float = 40.0
+    max_flatness_db: float = 6.0        # std-dev of power across the block top
+    duty_cycle: float = 0.4
+    window_sweeps: int = 10
+    min_sweeps: int = 5
+    gap_bins: int = 1                   # merge runs separated by <= this many bins
+    match_tolerance_mhz: float = 6.0
+
+
+def _params_from(cls, d: Optional[dict]):
+    d = d or {}
+    valid = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+    return cls(**valid)
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def find_runs(mask: np.ndarray, gap: int = 0) -> list[tuple[int, int]]:
+    """Return ``[(start, stop_exclusive), ...]`` of True runs in ``mask``.
+
+    Runs separated by ``<= gap`` False bins are merged.
+    """
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return []
+    runs: list[tuple[int, int]] = []
+    start = prev = int(idx[0])
+    for i in idx[1:]:
+        i = int(i)
+        if i - prev - 1 > gap:
+            runs.append((start, prev + 1))
+            start = i
+        prev = i
+    runs.append((start, prev + 1))
+    return runs
+
+
+def count_distinct(centers: list[float], min_sep: float) -> int:
+    """Greedy count of centres that are more than ``min_sep`` apart."""
+    count = 0
+    last = -np.inf
+    for c in sorted(centers):
+        if c - last > min_sep:
+            count += 1
+            last = c
+    return count
+
+
+# --------------------------------------------------------------------------- #
+# Baseline
+# --------------------------------------------------------------------------- #
+class Baseline:
+    """Per-bin noise floor model for one band."""
+
+    def __init__(self, band: BandConfig, params: BaselineParams):
+        self.band = band
+        self.params = params
+        self._buf: list[np.ndarray] = []
+        self._t0: Optional[float] = None
+        self.median: Optional[np.ndarray] = None
+        self.p90: Optional[np.ndarray] = None
+        self.spread: Optional[np.ndarray] = None
+        self.calibrated_at: Optional[float] = None
+
+    @property
+    def calibrated(self) -> bool:
+        return self.median is not None
+
+    def progress(self, now: Optional[float]) -> float:
+        if self.calibrated:
+            return 1.0
+        if self._t0 is None or now is None:
+            return 0.0
+        return float(min(0.99, max(0.0, (now - self._t0) / self.params.calibration_seconds)))
+
+    def feed_calibration(self, frame: SweepFrame) -> bool:
+        """Feed a frame during calibration.  Returns True once calibrated."""
+        if self._t0 is None:
+            self._t0 = frame.timestamp
+        self._buf.append(frame.powers_dbm.astype(float))
+        elapsed = frame.timestamp - self._t0
+        if elapsed >= self.params.calibration_seconds and len(self._buf) >= self.params.min_calibration_sweeps:
+            stack = np.vstack(self._buf)
+            if np.all(np.isnan(stack)):
+                return False
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN columns
+                med = np.nanmedian(stack, axis=0)
+                p90 = np.nanpercentile(stack, 90, axis=0)
+            fill_med = float(np.nanmedian(med))
+            fill_p90 = float(np.nanmedian(p90))
+            med = np.where(np.isnan(med), fill_med, med)
+            p90 = np.where(np.isnan(p90), fill_p90, p90)
+            self.median = med
+            self.p90 = p90
+            self.spread = np.maximum(p90 - med, 0.0)
+            self.calibrated_at = frame.timestamp
+            self._buf = []
+            return True
+        return False
+
+    def update_ema(self, powers: np.ndarray, spiking: np.ndarray) -> None:
+        """Slow EMA on bins that are valid and not spiking."""
+        assert self.median is not None and self.spread is not None
+        ok = ~spiking & ~np.isnan(powers)
+        a = self.params.ema_alpha
+        self.median[ok] = (1.0 - a) * self.median[ok] + a * powers[ok]
+        self.p90 = self.median + self.spread
+
+
+# --------------------------------------------------------------------------- #
+# Detectors
+# --------------------------------------------------------------------------- #
+@dataclass
+class _VTXTrack:
+    center_mhz: float
+    width_mhz: float
+    history: deque = field(default_factory=deque)
+    last_power: float = -200.0
+    matched_this_sweep: bool = False
+
+
+class BandClassifier:
+    """All RF detection state for a single band."""
+
+    def __init__(self, band: BandConfig, baseline: BaselineParams, fhss: FHSSParams, vtx: VTXParams):
+        self.band = band
+        self.fp = fhss
+        self.vp = vtx
+        self.baseline = Baseline(band, baseline)
+        self.freqs = band.bin_centers_mhz()
+        self.frames_seen = 0
+        # FHSS state
+        self._hops: deque[tuple[float, float, float]] = deque()  # (t, center, peak)
+        self._narrow_hist: deque[np.ndarray] = deque(maxlen=fhss.stationary_window_sweeps)
+        self._wifi_masks: list[tuple[float, float, float]] = []  # (lo, hi, expires)
+        # VTX state
+        self._tracks: list[_VTXTrack] = []
+
+    # ------------------------------------------------------------------ #
+    def process(self, frame: SweepFrame) -> list[RFDetection]:
+        self.frames_seen += 1
+        p = frame.powers_dbm.astype(float)
+        if not self.baseline.calibrated:
+            self.baseline.feed_calibration(frame)
+            return []
+
+        excess = p - self.baseline.p90
+        with np.errstate(invalid="ignore"):
+            fhss_mask = excess > self.fp.threshold_db
+            vtx_mask = excess > self.vp.threshold_db
+
+        out: list[RFDetection] = []
+        if self.band.fhss:
+            det = self._fhss(frame, p, fhss_mask)
+            if det:
+                out.append(det)
+        if self.band.vtx:
+            out.extend(self._vtx(frame, p, vtx_mask))
+
+        self.baseline.update_ema(p, fhss_mask | vtx_mask)
+        return out
+
+    # ------------------------------------------------------------------ #
+    def _fhss(self, frame: SweepFrame, p: np.ndarray, mask: np.ndarray) -> Optional[RFDetection]:
+        fp = self.fp
+        t = frame.timestamp
+        bw = self.band.bin_width_mhz
+
+        # Expire old Wi-Fi channel masks.
+        self._wifi_masks = [m for m in self._wifi_masks if m[2] > t]
+
+        narrow_now = np.zeros_like(mask)
+        candidates: list[tuple[int, int]] = []
+        for s, e in find_runs(mask):
+            width = e - s
+            lo = self.freqs[s] - bw / 2
+            hi = self.freqs[e - 1] + bw / 2
+            if width >= fp.wideband_min_bins:
+                # Wideband burst: mask every 20 MHz channel that could contain it.
+                pad = max(0.0, fp.wifi_channel_width_mhz - (hi - lo))
+                self._wifi_masks.append((lo - pad, hi + pad, t + fp.wifi_mask_hold_s))
+            elif fp.min_bins <= width <= fp.max_bins:
+                candidates.append((s, e))
+                narrow_now[s:e] = True
+
+        # Stationary-carrier suppression based on recent narrow-spike history.
+        hist_len = len(self._narrow_hist)
+        if hist_len:
+            counts = np.sum(np.vstack(self._narrow_hist), axis=0).astype(float)
+            # Dilate by one bin so slight frequency wobble is still "stationary".
+            counts = np.maximum.reduce([counts, np.roll(counts, 1), np.roll(counts, -1)])
+            ratio = counts / max(hist_len, fp.stationary_window_sweeps)
+        else:
+            ratio = np.zeros(len(mask))
+        self._narrow_hist.append(narrow_now)
+
+        for s, e in candidates:
+            seg = p[s:e]
+            k = s + int(np.nanargmax(seg))
+            center = float(self.freqs[k])
+            if any(lo <= center <= hi for lo, hi, _ in self._wifi_masks):
+                continue
+            if float(np.max(ratio[s:e])) > fp.stationary_ratio:
+                continue
+            self._hops.append((t, center, float(p[k])))
+
+        while self._hops and self._hops[0][0] < t - fp.window_s:
+            self._hops.popleft()
+
+        if not self._hops:
+            return None
+        centers = [h[1] for h in self._hops]
+        distinct = count_distinct(centers, fp.min_separation_mhz)
+        if distinct < fp.min_distinct_hops:
+            return None
+        lo, hi = min(centers), max(centers)
+        return RFDetection(
+            kind="FHSS",
+            band=self.band.name,
+            center_mhz=(lo + hi) / 2,
+            bandwidth_mhz=hi - lo,
+            peak_dbm=max(h[2] for h in self._hops),
+            timestamp=t,
+            details={"distinct_hops": distinct, "hops_in_window": len(self._hops),
+                     "span_mhz": [round(lo, 1), round(hi, 1)]},
+        )
+
+    # ------------------------------------------------------------------ #
+    def _vtx(self, frame: SweepFrame, p: np.ndarray, mask: np.ndarray) -> list[RFDetection]:
+        vp = self.vp
+        bw = self.band.bin_width_mhz
+        blocks: list[tuple[float, float, float]] = []  # (center, width, mean power)
+        for s, e in find_runs(mask, gap=vp.gap_bins):
+            width = (e - s) * bw
+            if not (vp.min_width_mhz <= width <= vp.max_width_mhz):
+                continue
+            seg = p[s:e]
+            n = e - s
+            inner = seg[int(n * 0.1): max(int(n * 0.9), int(n * 0.1) + 1)]
+            inner = inner[~np.isnan(inner)]
+            if inner.size < 3 or float(np.std(inner)) > vp.max_flatness_db:
+                continue
+            center = float((self.freqs[s] + self.freqs[e - 1]) / 2)
+            blocks.append((center, width, float(np.mean(inner))))
+
+        for tr in self._tracks:
+            tr.matched_this_sweep = False
+        for center, width, pw in blocks:
+            best = None
+            for tr in self._tracks:
+                if not tr.matched_this_sweep and abs(tr.center_mhz - center) <= vp.match_tolerance_mhz:
+                    best = tr
+                    break
+            if best is None:
+                best = _VTXTrack(center, width, deque(maxlen=vp.window_sweeps))
+                self._tracks.append(best)
+            best.center_mhz = 0.7 * best.center_mhz + 0.3 * center
+            best.width_mhz = width
+            best.last_power = pw
+            best.matched_this_sweep = True
+        for tr in self._tracks:
+            tr.history.append(tr.matched_this_sweep)
+        self._tracks = [tr for tr in self._tracks if any(tr.history)]
+
+        out = []
+        for tr in self._tracks:
+            n = len(tr.history)
+            if n < vp.min_sweeps:
+                continue
+            duty = sum(tr.history) / max(n, vp.window_sweeps)
+            if duty > vp.duty_cycle:
+                out.append(RFDetection(
+                    kind="VTX",
+                    band=self.band.name,
+                    center_mhz=tr.center_mhz,
+                    bandwidth_mhz=tr.width_mhz,
+                    peak_dbm=tr.last_power,
+                    timestamp=frame.timestamp,
+                    details={"duty_cycle": round(duty, 2), "width_mhz": round(tr.width_mhz, 1)},
+                ))
+        return out
+
+
+class RFClassifier:
+    """Dispatches frames to per-band classifiers."""
+
+    def __init__(self, bands: list[BandConfig], params: Optional[dict[str, Any]] = None):
+        params = params or {}
+        self.baseline_params = _params_from(BaselineParams, params.get("baseline"))
+        self.fhss_params = _params_from(FHSSParams, params.get("fhss"))
+        self.vtx_params = _params_from(VTXParams, params.get("vtx"))
+        self.bands = {b.name: b for b in bands}
+        self.reset()
+
+    def reset(self) -> None:
+        self._per_band = {
+            name: BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params)
+            for name, b in self.bands.items()
+        }
+        self._last_ts: Optional[float] = None
+
+    def process(self, frame: SweepFrame) -> list[RFDetection]:
+        self._last_ts = frame.timestamp
+        bc = self._per_band.get(frame.band.name)
+        if bc is None:
+            return []
+        return bc.process(frame)
+
+    @property
+    def calibrated(self) -> bool:
+        return all(bc.baseline.calibrated for bc in self._per_band.values())
+
+    def calibration_status(self, now: Optional[float] = None) -> dict[str, float]:
+        now = self._last_ts if now is None else now
+        return {name: round(bc.baseline.progress(now), 2) for name, bc in self._per_band.items()}
+
+    def frames_seen(self) -> dict[str, int]:
+        return {name: bc.frames_seen for name, bc in self._per_band.items()}

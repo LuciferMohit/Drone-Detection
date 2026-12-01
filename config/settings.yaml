@@ -1,0 +1,81 @@
+# Dual-Sensor Drone Detector - Phase 1 settings
+# Any value can be overridden on the command line (see `python main.py --help`).
+
+mode: sim              # sim | hybrid | live
+autostart: true        # start sensors immediately on launch
+
+rf:
+  enabled: true
+  bands:
+    - { name: "2.4", start_mhz: 2400, stop_mhz: 2485, fhss: true, vtx: false }
+    - { name: "5.8", start_mhz: 5725, stop_mhz: 5875, fhss: true, vtx: true }
+
+  hackrf:                       # used by live + hybrid
+    binary: hackrf_sweep
+    bin_width_hz: 500000        # -w
+    lna_gain: 32                # -l  (0-40, steps of 8)
+    vga_gain: 32                # -g  (0-62, steps of 2)
+    amp: 0                      # -a  (RF amp OFF)
+    sweeps_per_burst: 20        # -N  sweeps per band before switching band
+    serial: null                # -d  optional HackRF serial number
+
+  baseline:
+    calibration_seconds: 8.0
+    min_calibration_sweeps: 5
+    ema_alpha: 0.01
+
+  fhss:
+    threshold_db: 12.0          # spike must exceed p90 + this
+    min_bins: 1
+    max_bins: 4                 # 1-4 x 500 kHz bins = narrowband
+    window_s: 1.5
+    min_distinct_hops: 6
+    min_separation_mhz: 3.0
+    wideband_min_bins: 8        # runs >= 4 MHz are treated as Wi-Fi bursts
+    wifi_channel_width_mhz: 20.0
+    wifi_mask_hold_s: 0.0       # 0 = mask a Wi-Fi channel only in the sweep where its burst is seen
+    stationary_window_sweeps: 20
+    stationary_ratio: 0.3       # bin spiking in >30% of recent sweeps = fixed carrier
+
+  vtx:
+    threshold_db: 10.0
+    min_width_mhz: 10.0
+    max_width_mhz: 40.0
+    max_flatness_db: 6.0
+    duty_cycle: 0.4
+    window_sweeps: 10
+    min_sweeps: 5
+    gap_bins: 1
+
+  simulator:                    # used by sim + hybrid
+    sweep_rate_hz: 10           # sweeps per second, per band
+    noise_floor_dbm: -98.0
+    noise_sigma_db: 2.5
+    seed: null
+
+wifi:
+  enabled: true
+  interface: wlan0              # must already be in monitor mode for `live`
+  hybrid_source: sim            # hybrid mode Wi-Fi: "sim" (no root) or "live" (sniffer + injectable sim)
+  channels_24: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  channels_5: [36, 40, 44, 48, 149, 153, 157, 161, 165]
+  dwell_s: 0.25
+  extra_ouis: {}                # e.g. {"aa:bb:cc": "MyVendor"}
+  extra_ssid_prefixes: []
+
+engine:
+  rf_hold_s: 5.0                # RF detection stays active this long after last sighting
+  wifi_hold_s: 20.0             # longer: channel hopping means beacons are seen intermittently
+
+alerts:
+  sound: true
+  wav_path: /tmp/drone_alarm.wav
+  repeat_s: 3.0
+  players: [pw-play, paplay, aplay]
+
+dashboard:
+  enabled: true
+  host: 127.0.0.1
+  port: 8080
+
+status_interval_s: 5.0          # terminal status line period
