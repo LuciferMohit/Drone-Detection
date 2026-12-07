@@ -9,7 +9,7 @@ Monitor-mode handling is ported from Prototype 1 (drone_radar_gui.py):
   Ctrl+C, SIGTERM, or interpreter exit) it is switched back to managed and
   handed back to NetworkManager - your normal Wi-Fi reconnects by itself.
 
-Requires root (raw sockets + ``iw``/``ip``):  ``sudo .venv/bin/python main.py --mode live``
+Requires root (raw sockets + ``iw``/``ip``):  ``sudo .venv/bin/python main.py --iface <monitor-capable adapter>``
 """
 
 from __future__ import annotations
@@ -197,7 +197,7 @@ class WiFiLive(WiFiSource):
 
     def _preflight(self) -> None:
         if os.geteuid() != 0:
-            raise WiFiLiveError("live Wi-Fi capture needs root: sudo .venv/bin/python main.py --mode live")
+            raise WiFiLiveError("live Wi-Fi capture needs root: sudo .venv/bin/python main.py --iface <monitor-capable adapter>")
         for tool in ("iw", "ip"):
             if not shutil.which(tool):
                 raise WiFiLiveError(f"'{tool}' not found (sudo pacman -S iw iproute2)")

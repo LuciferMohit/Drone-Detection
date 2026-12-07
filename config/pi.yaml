@@ -1,0 +1,36 @@
+# Raspberry Pi 4B overlay - merged on top of settings.yaml:
+#   .venv/bin/python main.py --overlay config/pi.yaml
+# Only the values that differ from the laptop are listed here.
+
+wifi:
+  # The Pi's built-in Wi-Fi (brcmfmac) cannot do monitor mode.  Plug in a
+  # monitor-capable USB adapter (mt7612u / mt7921au, e.g. Alfa AWUS036ACM or
+  # AWUS036AXML), set enabled: true and interface: wlan1, and run as root
+  # (the systemd service in deploy/pi/ does this).
+  enabled: false
+  interface: wlan1
+
+alerts:
+  sound: false                  # no speaker on the Pi - the GPIO buzzer is used instead
+
+gpio:
+  enabled: true
+  # 1-channel 5 V optocoupler relay (low-level trigger: IN LOW = ON) switching the
+  # Active Buzzer 2510.  If the buzzer sounds when it should be silent and stops on
+  # an alarm, the board is high-level trigger: set true.  Verify with
+  #   .venv/bin/python scripts/gpio_selftest.py --overlay config/pi.yaml
+  relay_active_high: false
+  relay_mode: steady            # or slow_pulse (relay_pulse_s >= 1.0)
+  # The 2510 draws too much for a GPIO pin; it is switched by the relay.  Leave the
+  # direct buzzer pin (GPIO23) undriven unless a small buzzer + NPN transistor is fitted.
+  enable_direct_buzzer: false
+
+dashboard:
+  host: 0.0.0.0                 # reachable from your laptop/phone at http://<pi-ip>:8080
+  port: 8080
+  # The network can reach the controls, so set a token.  deploy/pi/setup.sh writes a
+  # random one to /etc/drone-detector.env (DRONE_DETECTOR_TOKEN), which the systemd
+  # service loads and which overrides this value.  Without one the app warns at startup.
+  auth_token: ""
+
+status_interval_s: 30.0         # less chatter in the systemd journal

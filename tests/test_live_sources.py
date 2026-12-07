@@ -1,4 +1,4 @@
-"""Milestone 2: live/hybrid source plumbing, Prototype 1 regressions, VTX hardening.
+"""Milestone 2: live source plumbing, Prototype 1 regressions, VTX hardening.
 
 Hardware is replaced by ``tests/fake_hackrf_sweep.py`` and fake ``iw``/``ip``
 runners, so these run anywhere without root.
@@ -18,10 +18,9 @@ from core.detector_engine import DetectorEngine
 from core.models import BandConfig
 from core.wifi_classifier import WiFiClassifier
 from sources.hackrf_live import HackRFLive, HackRFNotInstalled
-from sources.rf_hybrid import HybridRFSource
-from sources.rf_simulator import RFSimulator, VTXEmitter, WiFiDistractorEmitter
+from tests.simulators.rf_simulator import RFSimulator, VTXEmitter, WiFiDistractorEmitter
 from sources.wifi_live import ChannelHopper, MonitorMode, WiFiLive, order_channels
-from sources.wifi_simulator import build_beacon
+from tests.simulators.wifi_simulator import build_beacon
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = os.path.join(HERE, "fake_hackrf_sweep.py")
@@ -35,7 +34,7 @@ def fake_hackrf(monkeypatch):
 
 
 def _live(binary_cmd: str, **kw) -> HackRFLive:
-    live = HackRFLive(BANDS, binary=FAKE, sweeps_per_burst=10, retry_s=0.2, **kw)
+    live = HackRFLive(BANDS, binary=FAKE, sweeps_per_band=kw.pop("sweeps_per_band", 10), retry_s=0.2, **kw)
     # Run the fake through this venv's python regardless of shebang/PATH.
     live.command = (lambda orig: (lambda band: [sys.executable] + [c for c in orig(band) if c not in ("stdbuf", "-oL")]))(live.command)
     return live
@@ -48,8 +47,53 @@ def test_hackrf_command_matches_spec():
     cmd = HackRFLive(BANDS).command(BANDS[1])
     cmd = [c for c in cmd if c not in ("stdbuf", "-oL")]
     assert cmd == ["hackrf_sweep", "-f", "5725:5875", "-w", "500000", "-l", "32", "-g", "32",
-                   "-a", "0", "-N", "20"]
+                   "-a", "0", "-N", "60"]          # default rf.sweeps_per_band
     assert cmd.count("-f") == 1  # never several ranges in one process
+
+
+def test_hackrf_passes_configured_sweeps_per_band():
+    for n in (1, 80, 250):
+        cmd = HackRFLive(BANDS, sweeps_per_band=n).command(BANDS[0])
+        assert cmd[cmd.index("-N") + 1] == str(n)
+    # Old config key still works.
+    cmd = HackRFLive(BANDS, sweeps_per_burst=20).command(BANDS[0])
+    assert cmd[cmd.index("-N") + 1] == "20"
+
+
+def test_hackrf_rejects_sweep_forever():
+    with pytest.raises(ValueError, match="sweeps_per_band"):
+        HackRFLive(BANDS, sweeps_per_band=0)   # -N 0 would never leave the first band
+
+
+def test_hackrf_stop_does_not_wait_for_all_sweeps(fake_hackrf, monkeypatch):
+    """A long -N burst must be cut short by stop(), not run to completion."""
+    monkeypatch.setenv("FAKE_HACKRF_RATE", "20")     # 100000 sweeps would take ~83 min
+    src = _live(fake_hackrf, sweeps_per_band=100_000)
+    got = threading.Event()
+
+    def consume():
+        for _ in src.frames():
+            got.set()
+
+    t = threading.Thread(target=consume, daemon=True)
+    t.start()
+    assert got.wait(5), "no frames from fake hackrf_sweep"
+    proc = src._proc
+    t0 = time.time()
+    src.stop()
+    t.join(timeout=5)
+    assert not t.is_alive(), "reader thread still blocked after stop()"
+    assert proc is not None and proc.poll() is not None, "hackrf_sweep still running"
+    assert time.time() - t0 < 3.0
+
+
+def test_hackrf_child_survives_terminal_sigint(fake_hackrf):
+    """hackrf_sweep runs in its own session, so a terminal Ctrl+C reaches only the app."""
+    src = _live(fake_hackrf, sweeps_per_band=100_000)
+    it = src.frames()
+    next(it)
+    assert os.getsid(src._proc.pid) != os.getsid(0)
+    src.stop()
 
 
 def test_hackrf_rejects_invalid_gains():
@@ -94,23 +138,6 @@ def test_hackrf_unplugged_reports_and_retries(fake_hackrf, monkeypatch):
     t.join(timeout=5)
     assert out, "did not recover after the HackRF came back"
     assert src.last_error is None
-
-
-def test_hybrid_overlays_drones_on_live_floor(fake_hackrf):
-    hy = HybridRFSource(_live(fake_hackrf), seed=3)
-    eng = DetectorEngine(BANDS, rf_params={"baseline": {"calibration_seconds": 1.0}})
-    eng.start()
-    t_inj = None
-    for f in hy.frames():
-        eng.process_sweep(f)
-        if t_inj is None and eng.rf.calibrated:
-            t_inj = time.time()
-            hy.inject("fhss")
-        if t_inj and eng.active or (t_inj and time.time() - t_inj > 5):
-            break
-    hy.stop()
-    assert -80 < hy.floor["2.4"] < -64          # fake floor is -72 dB (uncalibrated, like real)
-    assert "RF:FHSS:2.4" in eng.active
 
 
 # --------------------------------------------------------------------------- #

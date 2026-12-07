@@ -26,6 +26,7 @@ Pipeline per band:
 
 from __future__ import annotations
 
+import threading
 import warnings
 from collections import deque
 from dataclasses import dataclass, field
@@ -391,21 +392,44 @@ class RFClassifier:
         self.fhss_params = _params_from(FHSSParams, params.get("fhss"))
         self.vtx_params = _params_from(VTXParams, params.get("vtx"))
         self.bands = {b.name: b for b in bands}
+        # Guards _per_band: the RF thread processes frames while the dashboard
+        # thread may ask for a recalibration at any moment.
+        self._lock = threading.RLock()
+        self.recalibrations = 0
         self.reset()
 
+    def _new_band(self, b: BandConfig) -> BandClassifier:
+        return BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params)
+
     def reset(self) -> None:
-        self._per_band = {
-            name: BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params)
-            for name, b in self.bands.items()
-        }
-        self._last_ts: Optional[float] = None
+        with self._lock:
+            self._per_band = {name: self._new_band(b) for name, b in self.bands.items()}
+            self._last_ts: Optional[float] = None
+
+    def reset_baseline(self) -> None:
+        """Forget the learned noise floor (per-bin median / p90) and re-enter calibration.
+
+        The FHSS hop history and VTX tracks are cleared too - they were measured
+        against the old baseline.  Frame counters are kept.  Thread-safe.
+        """
+        with self._lock:
+            fresh = {}
+            for name, b in self.bands.items():
+                bc = self._new_band(b)
+                old = self._per_band.get(name)
+                if old is not None:
+                    bc.frames_seen = old.frames_seen
+                fresh[name] = bc
+            self._per_band = fresh
+            self.recalibrations += 1
 
     def process(self, frame: SweepFrame) -> list[RFDetection]:
-        self._last_ts = frame.timestamp
-        bc = self._per_band.get(frame.band.name)
-        if bc is None:
-            return []
-        return bc.process(frame)
+        with self._lock:
+            self._last_ts = frame.timestamp
+            bc = self._per_band.get(frame.band.name)
+            if bc is None:
+                return []
+            return bc.process(frame)
 
     @property
     def calibrated(self) -> bool:

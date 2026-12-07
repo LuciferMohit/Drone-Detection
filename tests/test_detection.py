@@ -17,13 +17,14 @@ from scapy.layers.dot11 import Dot11, Dot11Beacon, Dot11Elt, RadioTap
 
 from alerts.base import AlertSink
 from alerts.desktop_alert import generate_alarm_wav
-from core.detector_engine import STATE_ALERT, STATE_CALIBRATING, STATE_CLEAR, DetectorEngine
+from core.detector_engine import (STATE_ALERT, STATE_CALIBRATING, STATE_CLEAR, STATE_POSSIBLE,
+                                  DetectorEngine)
 from core.models import BandConfig, DetectionEvent
 from core.rf_classifier import count_distinct, find_runs
 from core.wifi_classifier import WiFiClassifier, parse_astm_remote_id
 from sources.hackrf_csv import SweepParser, format_line
-from sources.rf_simulator import RFSimulator
-from sources.wifi_simulator import WiFiSimulator, build_beacon, build_remote_id_beacon
+from tests.simulators.rf_simulator import RFSimulator
+from tests.simulators.wifi_simulator import WiFiSimulator, build_beacon, build_remote_id_beacon
 
 T0 = 1_750_000_000.0
 CAL_S = 8.0
@@ -37,11 +38,23 @@ def make_bands() -> list[BandConfig]:
 
 class RecordingSink(AlertSink):
     def __init__(self) -> None:
-        self.detections: list[DetectionEvent] = []
+        self.detections: list[DetectionEvent] = []   # confirmed -> alarm
+        self.possibles: list[DetectionEvent] = []    # weak -> amber, no alarm
         self.clears = 0
+        self.downgrades = 0
+
+    @property
+    def all(self) -> list[DetectionEvent]:
+        return self.detections + self.possibles
 
     def on_detection(self, event: DetectionEvent) -> None:
         self.detections.append(event)
+
+    def on_possible(self, event: DetectionEvent) -> None:
+        self.possibles.append(event)
+
+    def on_downgrade(self) -> None:
+        self.downgrades += 1
 
     def on_clear(self) -> None:
         self.clears += 1
@@ -50,9 +63,9 @@ class RecordingSink(AlertSink):
 class Harness:
     """Engine + simulators stepped together in simulated time."""
 
-    def __init__(self, seed: int):
+    def __init__(self, seed: int, **engine_kw):
         self.bands = make_bands()
-        self.engine = DetectorEngine(self.bands)
+        self.engine = DetectorEngine(self.bands, **engine_kw)
         self.sink = RecordingSink()
         self.engine.sinks.append(self.sink)
         self.engine.start()
@@ -84,7 +97,7 @@ def test_scenario1_quiet_floor_no_false_alarms(seed):
     h = Harness(seed)
     h.calibrate()
     h.run(60.0)
-    assert h.sink.detections == [], [d.type for d in h.sink.detections]
+    assert h.sink.all == [], [d.type for d in h.sink.all]
     assert h.engine.state == STATE_CLEAR
     # Noise floor sanity: simulated floor is -98 dBm +/- 2.5 dB.
     bl = h.engine.rf._per_band["2.4"].baseline
@@ -101,7 +114,7 @@ def test_scenario2_stationary_wifi_suppressed(seed):
     h.rf.inject("wifi_noise", duration_s=None, start=h.t)   # RF: bursty 20 MHz traffic
     h.wifi.inject("wifi_noise", duration_s=None, start=h.t)  # Wi-Fi: 4x benign beacon/probe rate
     h.run(60.0)
-    assert h.sink.detections == [], [d.type for d in h.sink.detections]
+    assert h.sink.all == [], [d.type for d in h.sink.all]
     assert h.engine.state == STATE_CLEAR
 
 
@@ -111,7 +124,7 @@ def test_scenario2_wifi_present_during_calibration():
     h.rf.inject("wifi_noise", duration_s=None, start=h.t)
     h.calibrate()
     h.run(45.0)
-    assert h.sink.detections == []
+    assert h.sink.all == []
 
 
 # --------------------------------------------------------------------------- #
@@ -122,15 +135,17 @@ def test_scenario3_fhss_detected_within_2s(seed):
     h = Harness(seed)
     h.calibrate()
     h.run(5.0)
-    assert h.sink.detections == []
+    assert h.sink.all == []
     t_inject = h.t
     h.rf.inject("fhss", duration_s=10.0, start=t_inject)
     h.run(3.0)
-    rf = [d for d in h.sink.detections if d.key == "RF:FHSS:2.4"]
+    rf = [d for d in h.sink.possibles if d.key == "RF:FHSS:2.4"]
     assert rf, "FHSS intruder not detected"
     latency = rf[0].first_seen - t_inject
     assert latency <= 2.0, f"latency {latency:.2f}s"
-    assert h.engine.state == STATE_ALERT
+    # A hopper alone is indistinguishable from Bluetooth: amber, no alarm.
+    assert h.engine.state == STATE_POSSIBLE
+    assert h.sink.detections == []
     # Drone leaves -> alert clears after hold time.
     h.run(7.0 + 1.5 + h.engine.rf_hold_s + 1.0)  # emitter end + hop window + hold
     assert h.engine.state == STATE_CLEAR
@@ -142,11 +157,11 @@ def test_scenario3_fhss_detected_despite_wifi_distractor():
     h.calibrate()
     h.rf.inject("wifi_noise", duration_s=None, start=h.t)
     h.run(5.0)
-    assert h.sink.detections == []
+    assert h.sink.all == []
     t_inject = h.t
     h.rf.inject("fhss", duration_s=10.0, start=t_inject)
     h.run(4.0)
-    rf = [d for d in h.sink.detections if d.source == "RF"]
+    rf = [d for d in h.sink.all if d.source == "RF"]
     assert rf and rf[0].first_seen - t_inject <= 3.0
 
 
@@ -158,7 +173,7 @@ def test_scenario4_vtx_and_tello_detected_immediately(seed):
     h = Harness(seed)
     h.calibrate()
     h.run(3.0)
-    assert h.sink.detections == []
+    assert h.sink.all == []
     t_inject = h.t
     h.rf.inject("vtx", duration_s=10.0, start=t_inject)
     h.wifi.inject("tello", duration_s=10.0, start=t_inject)
@@ -260,3 +275,57 @@ def test_alarm_wav_generated(tmp_path):
     with wave.open(p) as w:
         assert w.getnchannels() == 1 and w.getframerate() == 22050 and w.getnframes() > 10000
     assert os.path.getsize(p) > 20000
+
+
+# --------------------------------------------------------------------------- #
+# Alert levels - weak (FHSS) vs strong (VTX / Wi-Fi / Remote ID)
+# --------------------------------------------------------------------------- #
+def test_fhss_alone_is_possible_not_alarm():
+    """A phone<->smartwatch Bluetooth link looks exactly like this: amber only."""
+    h = Harness(11)
+    h.calibrate()
+    h.rf.inject("fhss", duration_s=None, start=h.t)
+    h.run(10.0)
+    assert h.engine.state == STATE_POSSIBLE
+    assert h.sink.detections == []
+    assert [d.key for d in h.sink.possibles] == ["RF:FHSS:2.4"]
+    snap = h.engine.snapshot(h.t)
+    assert snap["detections"][0]["details"]["indicator"] == "weak"
+
+
+def test_fhss_confirmed_by_vtx_raises_alarm_then_downgrades():
+    h = Harness(12)
+    h.calibrate()
+    h.rf.inject("fhss", duration_s=None, start=h.t)
+    h.run(3.0)
+    assert h.engine.state == STATE_POSSIBLE
+    h.rf.inject("vtx", duration_s=6.0, start=h.t)
+    h.run(3.0)
+    assert h.engine.state == STATE_ALERT
+    assert [d.key for d in h.sink.detections if d.key.startswith("RF:VTX")]
+    assert h.engine.snapshot(h.t)["detections"]
+    # VTX goes away, hopper stays: alarm stops but vicinity is not "clear".
+    h.run(3.0 + h.engine.rf_hold_s + 2.0)
+    assert h.engine.state == STATE_POSSIBLE
+    assert h.sink.downgrades == 1
+    assert h.sink.clears == 0
+
+
+def test_fhss_confirmed_by_drone_wifi():
+    h = Harness(13)
+    h.calibrate()
+    h.rf.inject("fhss", duration_s=None, start=h.t)
+    h.run(3.0)
+    h.wifi.inject("tello", duration_s=None, start=h.t)
+    h.run(2.0)
+    assert h.engine.state == STATE_ALERT
+    assert [d for d in h.sink.detections if d.source == "Wi-Fi"]
+
+
+def test_weak_prefixes_empty_restores_fhss_alarm():
+    h = Harness(14, weak_key_prefixes=[])
+    h.calibrate()
+    h.rf.inject("fhss", duration_s=None, start=h.t)
+    h.run(3.0)
+    assert h.engine.state == STATE_ALERT
+    assert [d.key for d in h.sink.detections] == ["RF:FHSS:2.4"]

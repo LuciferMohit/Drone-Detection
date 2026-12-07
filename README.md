@@ -5,9 +5,10 @@ Detects consumer, hobbyist and FPV drones entering the vicinity using two sensor
 | Sensor | Hardware | Detects |
 |---|---|---|
 | **RF spectrum** | HackRF One running `hackrf_sweep` | FHSS control links (ExpressLRS 2.4, DJI control), 5.8 GHz analog/digital video (VTX) |
-| **Wi-Fi** | Laptop Intel `iwlwifi` card in monitor mode | Wi-Fi drones by OUI, SSID (Tello, DJI, Parrot…), ASTM F3411 Remote ID |
+| **Wi-Fi** | Laptop Intel `iwlwifi` card, or a USB adapter on the Pi, in monitor mode | Wi-Fi drones by OUI, SSID (Tello, DJI, Parrot…), ASTM F3411 Remote ID |
 
-Alerts: big banner on a local web dashboard (`http://localhost:8080`), terminal messages, a two-tone laptop buzzer, and a daily CSV log in `logs/`.
+Alerts: big banner on a web dashboard (`http://localhost:8080`), terminal messages, a two-tone laptop buzzer
+or Raspberry Pi GPIO LEDs/buzzer/siren relay, and a daily CSV log in `logs/`.
 
 ## Setup (CachyOS / Arch)
 
@@ -19,40 +20,28 @@ python -m venv .venv
 hackrf_info                               # with the HackRF plugged in: "Found HackRF"
 ```
 
-## Running — three modes
+## Running (real sensors only)
 
-### 1. `sim` — everything simulated (no hardware, no root)
+The detector always uses the real hardware. There is no simulated or injected signal in the
+application; the signal simulators exist only in `tests/simulators/` to drive the test suite.
+
+### HackRF only (no root, keeps your normal Wi-Fi)
 ```bash
-.venv/bin/python main.py
+.venv/bin/python main.py --no-wifi
 ```
-Open http://localhost:8080. After 8 s of calibration, use the red **Inject** buttons
-(FHSS drone, 5.8 GHz VTX, Tello Wi-Fi, Remote ID) or **Wi-Fi noise** (must *not* alarm).
+The `hackrf` package's udev rules give your desktop user USB access, so no `sudo` is needed.
+**Leave it running a few minutes with no drone around — it should stay CLEAR or, with Bluetooth
+gadgets nearby, amber at most.** That is the false-alarm test for your site.
 
-Scripted injections: `.venv/bin/python main.py --inject fhss@12 --inject tello@20`
-
-### 2. `hybrid` — real HackRF noise floor + simulated drones (no root)
+### HackRF + Wi-Fi monitor mode (root)
 ```bash
-.venv/bin/python main.py --mode hybrid
-```
-Your real antenna, real local Wi-Fi/Bluetooth and real noise go through the detector;
-injected drones are added on top, scaled to your measured floor. **Leave it running a few
-minutes with nothing injected — it should stay CLEAR.** That is the false-alarm test for your site.
-
-Want the live Wi-Fi sniffer too (needs root): `sudo .venv/bin/python main.py --mode hybrid --hybrid-wifi live`
-
-No HackRF yet? `--hackrf-binary tests/fake_hackrf_sweep.py` runs a stand-in that speaks the same CLI and CSV.
-
-### 3. `live` — real HackRF + real Wi-Fi sniffing (root)
-```bash
-sudo .venv/bin/python main.py --mode live
+sudo .venv/bin/python main.py
 ```
 * **Your normal Wi-Fi disconnects while this runs.** `wlan0` is switched to monitor mode
   (NetworkManager is told to release it) and restored automatically on exit — Ctrl+C,
   the dashboard STOP button, or closing the terminal. Internet resumes by itself.
 * The buzzer still plays through your desktop audio (it runs the player as your user).
-* RF only (keeps your normal Wi-Fi; usually no root needed, since the `hackrf` package's udev rules
-  give your desktop user access): `.venv/bin/python main.py --mode live --no-wifi`
-* Wi-Fi only: `sudo .venv/bin/python main.py --mode live --no-rf`
+* Wi-Fi only: `sudo .venv/bin/python main.py --no-rf`
 
 If restore ever fails (e.g. power cut mid-run):
 ```bash
@@ -60,14 +49,74 @@ sudo ip link set wlan0 down && sudo iw dev wlan0 set type managed && sudo ip lin
 sudo nmcli device set wlan0 managed yes
 ```
 
+### Raspberry Pi 4B
+See **[docs/HARDWARE_PI.md](docs/HARDWARE_PI.md)** for the parts list, wiring and the one-command
+install (`bash deploy/pi/setup.sh`). On the Pi the detector runs as a systemd service with
+`--overlay config/pi.yaml` (GPIO LEDs/buzzer/relay on, dashboard on the LAN, Wi-Fi off until a
+monitor-mode USB adapter is added).
+
+### Clean-site field test (Bluetooth-free location)
+`config/site_test.yaml` makes a frequency hopper alone raise the **red** alarm (`engine.weak_key_prefixes: []`),
+runs RF only, enables GPIO and dwells 80 sweeps per band:
+```bash
+.venv/bin/python main.py --overlay config/pi.yaml --overlay config/site_test.yaml
+```
+Only use it where no Bluetooth or other 2.4 GHz gadget is in range — those will also go red.
+
+### Dashboard controls, access token and health bar
+Buttons: START / STOP, **RECALIBRATE (8s)** (re-learn the RF noise floor after moving the antenna),
+**MUTE / UNMUTE BUZZER**, **START / STOP RECORDING** (raw sweeps, see below). A health bar shows HackRF
+sweeps/s and time since the last sweep (**RF STALE** after 10 s without one), CPU temperature and free disk
+(warning under 500 MB). Set an access token to lock the buttons — viewing stays open:
+```bash
+DRONE_DETECTOR_TOKEN='pick-a-long-random-string' .venv/bin/python main.py --host 0.0.0.0
+```
+(or `dashboard.auth_token` in the config). Browsers log in at `/login` (session cookie, HttpOnly,
+SameSite=Strict); scripts send `Authorization: Bearer <token>`, e.g.
+`curl -X POST -H "Authorization: Bearer $DRONE_DETECTOR_TOKEN" http://<pi>:8080/api/recalibrate`.
+The app warns at startup if the dashboard listens on the network without a token. On the Pi,
+`deploy/pi/setup.sh` creates a random token in `/etc/drone-detector.env` (`sudo cat` it to log in).
+
+### Friendly drones (whitelist)
+Your own drones can be whitelisted so they don't set off the alarm: press **Whitelist** next to a detection
+(Wi-Fi drones are added by Remote ID serial, MAC or SSID; a 5.8 GHz video link by an RF mask of ±15 MHz
+around its centre), or edit `config/whitelist.json`:
+```json
+{"macs": ["60:60:1f:ab:cd:ef"], "ssids": ["TELLO-MYDRONE", "MYQUAD-*"], "remote_ids": ["1581F5FKD229400N"],
+ "rf_masks": [{"band": "5.8", "center_mhz": 5800, "half_width_mhz": 15, "label": "own FPV quad"}]}
+```
+A friendly drone still shows in the table (green **FRIENDLY** badge) and the CSV log, but never turns the
+banner amber/red or sounds the buzzer/relay; the banner reads `CLEAR (FRIENDLY DRONE ONLY)`. Any other,
+unwhitelisted drone at the same time alarms normally. Frequency hoppers can't be whitelisted with one click
+(Bluetooth looks the same). API (needs the access token): `POST /api/whitelist` with `{"key": "<detection key>"}`
+or `{"kind": "macs", "value": "..."}`, `DELETE /api/whitelist` with `{"kind", "value"}`; `GET /api/whitelist` lists it.
+
+### Recording real signals and replaying them offline
+Record the raw `hackrf_sweep` output of a field session (rotated files, oldest deleted above the cap):
+```bash
+.venv/bin/python main.py --no-wifi --record-raw recordings
+```
+(or `rf.record_raw_enabled: true` in the config). Files are `recordings/raw_sweep_YYYYMMDD_HHMMSS.csv.gz`,
+max `rf.record_max_file_mb` (50) each and `rf.record_max_total_mb` (1024) in total. Replay one through the
+exact same parser → classifier → engine, at full speed, to see what the detector would have done or to tune thresholds:
+```bash
+.venv/bin/python scripts/replay_sweep.py recordings/raw_sweep_20261204_101500.csv.gz
+.venv/bin/python scripts/replay_sweep.py CAPTURE --overlay config/site_test.yaml --json
+```
+It prints calibration stats, every CLEAR/AMBER/RED transition, and each detection's span, peak level and hits.
+Detection logs (`logs/detections_*.csv`) are pruned at daily rollover: older than `logging.max_days` (30) or over
+`logging.max_total_mb` (256).
+
 ### Useful flags
 | Flag | Effect |
 |---|---|
+| `--overlay FILE.yaml` | merge extra settings on top of `config/settings.yaml`; repeatable, applied in order (e.g. `--overlay config/pi.yaml --overlay config/site_test.yaml`) |
 | `--amp` | HackRF RF amp **on** (+~11 dB, ~3× range). Keep transmitters ≥ 50 cm from the antenna — HackRF is damaged above about −5 dBm input |
 | `--no-sound` / `--no-dashboard` | quieter / headless |
 | `--port 8081` / `--host 0.0.0.0` | dashboard address (`0.0.0.0` exposes it to your LAN) |
 | `--iface wlan1` | different Wi-Fi adapter |
-| `--seed 3` | repeatable simulation |
+| `--record-raw DIR` | record raw `hackrf_sweep` output to DIR (see above) |
+| `--hackrf-binary tests/fake_hackrf_sweep.py` | development only: a stand-in that speaks the `hackrf_sweep` CLI and CSV (noise only, no drones) |
 
 Everything else is in `config/settings.yaml` (bands, thresholds, gains, channels, hold times).
 
@@ -76,15 +125,17 @@ Everything else is in `config/settings.yaml` (bands, thresholds, gains, channels
 |---|---|
 | `CALIBRATING` | first 8 s per band: learning the noise floor — keep drones away |
 | `CLEAR (SCANNING)` | sensors working, nothing detected |
-| `DRONE IN VICINITY!` | at least one active detection (RF held 5 s, Wi-Fi 20 s after last sighting) |
-| `SENSORS OFFLINE` | no working sensor — the reason and fix are shown underneath |
+| `POSSIBLE DRONE (UNCONFIRMED)` | amber, no buzzer: only a 2.4/5.8 GHz frequency hopper is active. Could be a drone control link, but Bluetooth (phone ↔ smartwatch, earbuds), wireless keyboards/mice look the same to `hackrf_sweep` |
+| `DRONE IN VICINITY!` | red + buzzer: at least one confirmed detection — 5.8 GHz VTX/downlink, drone Wi-Fi (OUI/SSID) or Remote ID (RF held 8 s, Wi-Fi 20 s after last sighting) |
+| `DEGRADED (RF STALE)` | one sensor has stopped delivering data (e.g. no HackRF sweep for 10 s); the other keeps scanning. Amber LED blinks |
+| `SENSORS OFFLINE` | every enabled sensor is dead or stale (or none is enabled) — the unit is blind, never shown as CLEAR; the reason and fix are shown underneath. Green LED off, amber blinks |
 | `STOPPED` | press START |
 
 **MUTE BUZZER** silences until the vicinity clears; the next intrusion re-arms it.
 
 ## How detection works
 **RF** (`core/rf_classifier.py`), per band, from `hackrf_sweep -w 500000 -l 32 -g 32 -a 0`,
-one band per process (`-N` bursts, time-sliced 2.4 GHz → 5.8 GHz → …):
+one band per process (`-N rf.sweeps_per_band`, default 60, time-sliced 2.4 GHz → 5.8 GHz → …):
 1. **Baseline** — 8 s of per-bin median + p90, then a slow EMA (α = 0.01) on non-spiking bins.
 2. **FHSS** — narrow spikes (1–4 bins) > p90 + 12 dB landing on ≥ 6 centres > 3 MHz apart within 1.5 s.
    Wi-Fi bursts (≥ 4 MHz wide) mask their 20 MHz channel *in that sweep*; bins that spike in > 30 % of
@@ -97,7 +148,7 @@ transmitter), SSID prefix (`TELLO-`, `RMTT-`, `DJI-`, `Spark-`, `Mavic-`, `Phant
 `ANAFI-`, `Skydio-`, `Autel-`, `FPV-`, `SYMA-`), ASTM F3411 vendor IE `FA 0B BC 0D` (Basic ID +
 Location decoded). Channel hopper: 1/6/11 first, then 2.4 GHz, then 5 GHz; unsupported channels pruned.
 
-## Deviations from the original spec (deliberate, measured in simulation)
+## Deviations from the original spec (deliberate, measured with the test simulators)
 | Spec | Now | Why |
 |---|---|---|
 | Wi-Fi channel mask held ~2 s | masked only within the same sweep (`wifi_mask_hold_s: 0`) | with channels 1/6/11 busy, a held mask blanked almost the whole 2.4 GHz band and real FHSS drones were missed |
@@ -109,7 +160,9 @@ Location decoded). Channel hopper: 1/6/11 first, then 2.4 GHz, then 5 GHz; unsup
 * **TBS Crossfire / 900 MHz ELRS are not covered by default** — they use 868/915 MHz. An optional
   `0.9` band (850–890 MHz) exists in `settings.yaml` (`enabled: false`); it needs a 900 MHz antenna,
   and the GSM-900 uplink (890–915 MHz, frequency-hopping phones) can mimic a control link.
-* **Bluetooth Classic** (earbuds, speakers) hops like a drone control link and can trigger the FHSS detector at close range.
+* **Bluetooth** (phone ↔ smartwatch, earbuds, speakers) hops across 2402–2480 MHz exactly like a drone control link, so FHSS detections are
+  treated as *unconfirmed* (amber, no buzzer). A drone with **only** a control link and no 5.8 GHz video, drone Wi-Fi or Remote ID
+  therefore stays amber. To make FHSS alone sound the red alarm again set `engine.weak_key_prefixes: []` in `settings.yaml`.
 * **DJI OcuSync / O3 / O4** downlinks change channel; VTX tracking may not lock — needs testing with a real DJI drone.
 * **Remote ID over Bluetooth** and Wi-Fi NAN action frames are not decoded (Wi-Fi beacon Remote ID is).
 * `hackrf_sweep` dB values are uncalibrated (relative); RSSI columns for RF are relative, not true dBm.
@@ -117,6 +170,7 @@ Location decoded). Channel hopper: 1/6/11 first, then 2.4 GHz, then 5 GHz; unsup
 ## Project layout
 ```
 config/settings.yaml      all tunables
+config/pi.yaml            Raspberry Pi overlay (GPIO on, LAN dashboard, no speaker)
 core/                     detection logic — no hardware imports
   models.py               SweepFrame, WiFiHit, RFDetection, DetectionEvent
   rf_classifier.py        baseline, FHSS, VTX
@@ -124,15 +178,17 @@ core/                     detection logic — no hardware imports
   detector_engine.py      fuses both sensors, state machine, whitelist hook (DetectionFilter)
 sources/                  everything that produces data
   base.py                 RFSource / WiFiSource interfaces
-  hackrf_csv.py           hackrf_sweep CSV → SweepFrame (shared by sim, hybrid, live)
-  rf_simulator.py         synthetic hackrf_sweep + drone / Wi-Fi emitters
-  wifi_simulator.py       synthetic 802.11 beacons / probes / Remote ID
+  hackrf_csv.py           hackrf_sweep CSV → SweepFrame
   hackrf_live.py          hackrf_sweep subprocess, band time-slicing, unplug/retry
-  rf_hybrid.py            live sweeps + injected emitters
+  raw_recorder.py         raw hackrf_sweep flight recorder (rotation + size cap)
   wifi_live.py            monitor mode (auto + restore), iw channel hopper, Scapy sniffer
-alerts/                   AlertSink interface, desktop buzzer, CSV logger
+alerts/                   AlertSink interface, desktop buzzer, Pi GPIO (gpio_alert.py), CSV logger
 ui/web_dashboard.py       stdlib http.server dashboard
-tests/                    pytest suite + fake_hackrf_sweep.py
+deploy/pi/                setup.sh + systemd unit for the Raspberry Pi
+docs/HARDWARE_PI.md       Pi + HackRF parts list, wiring, bring-up checklist
+scripts/replay_sweep.py   offline replay of a raw recording through the detector
+tests/                    pytest suite, fake_hackrf_sweep.py
+  simulators/             test-only synthetic hackrf_sweep / 802.11 generators (never used by the app)
 ```
 
 ## Tests
@@ -141,10 +197,10 @@ tests/                    pytest suite + fake_hackrf_sweep.py
 ```
 Covers the 4 spec scenarios (quiet floor, stationary Wi-Fi, FHSS ≤ 2 s, VTX + Tello), Wi-Fi parsing
 (incl. a real Tello capture from Prototype 1), the `hackrf_sweep` subprocess path (via the fake binary),
-monitor-mode switch/restore, channel pruning, and VTX Wi-Fi rejection.
+monitor-mode switch/restore, channel pruning, VTX Wi-Fi rejection, the amber/red alert levels,
+the Pi GPIO outputs (with a fake `gpiozero`) and a check that the app never imports the simulators.
 
 ## Later phases (hooks already in place)
 * **Whitelist** — implement `DetectionFilter.allow()` and append to `engine.filters`.
-* **Raspberry Pi 4B** — add an `AlertSink` for GPIO relay/siren/LEDs; use a USB adapter with
-  external antenna (e.g. MT7612U) via `--iface`; run headless with `--no-dashboard` or `--host 0.0.0.0`.
-* **systemd** — `main.py` already handles SIGTERM cleanly (restores Wi-Fi).
+* **Pi Wi-Fi sensor** — add a monitor-mode USB adapter (e.g. MT7612U) and enable it in `config/pi.yaml`.
+* **IQ-based hopper classification** — tell Bluetooth from drone control links (see "Known limitations").

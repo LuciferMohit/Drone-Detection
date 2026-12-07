@@ -19,7 +19,7 @@ from scapy.layers.dot11 import Dot11, Dot11Beacon, Dot11Elt, Dot11ProbeReq, Radi
 
 from core.wifi_classifier import ASTM_RID_PREFIX, channel_to_freq
 from sources.base import WiFiSource
-from sources.rf_simulator import DEFAULT_DURATIONS
+from tests.simulators.rf_simulator import DEFAULT_DURATIONS
 
 BROADCAST = "ff:ff:ff:ff:ff:ff"
 

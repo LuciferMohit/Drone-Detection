@@ -26,6 +26,7 @@ from core.models import DetectionEvent
 
 RED = "\033[1;97;41m"
 GREEN = "\033[1;30;42m"
+AMBER = "\033[1;30;43m"
 RESET = "\033[0m"
 
 
@@ -112,6 +113,35 @@ class DesktopAlert(AlertSink):
             print(f"{RED} DRONE IN VICINITY {RESET} {ts} [{event.source}] {event.type} @ {event.freq_label}{rssi}",
                   flush=True)
         self._alarm.set()
+
+    def on_possible(self, event: DetectionEvent) -> None:
+        # Weak indicator (could be Bluetooth etc.): console only, no buzzer.
+        if self.console:
+            ts = datetime.fromtimestamp(event.first_seen).strftime("%H:%M:%S")
+            rssi = "" if event.rssi_dbm is None else f" {event.rssi_dbm:.0f} dBm"
+            print(f"{AMBER} POSSIBLE DRONE {RESET} {ts} [{event.source}] {event.type} @ {event.freq_label}{rssi}"
+                  " (unconfirmed - could be Bluetooth/other 2.4 GHz device)", flush=True)
+
+    def on_downgrade(self) -> None:
+        self._alarm.clear()
+        if self.console:
+            print(f"{AMBER} UNCONFIRMED {RESET} {datetime.now():%H:%M:%S} confirmed drone signals gone;"
+                  " only weak indicators remain", flush=True)
+
+    def on_offline(self) -> None:
+        if self.console:
+            print(f"{RED} SENSORS OFFLINE {RESET} {datetime.now():%H:%M:%S} no sensor is delivering data -"
+                  " the detector is blind (check the HackRF / Wi-Fi adapter)", flush=True)
+
+    def on_degraded(self, failed: list[str]) -> None:
+        if self.console:
+            print(f"{AMBER} DEGRADED {RESET} {datetime.now():%H:%M:%S} {', '.join(failed)} not delivering data;"
+                  " still scanning with the other sensor", flush=True)
+
+    def on_recovered(self) -> None:
+        if self.console:
+            print(f"{GREEN} SENSORS OK {RESET} {datetime.now():%H:%M:%S} all sensors delivering data again",
+                  flush=True)
 
     def on_clear(self) -> None:
         self._alarm.clear()

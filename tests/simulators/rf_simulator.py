@@ -5,8 +5,8 @@ segment layout, interleaved order and rounding of the upper band edge) and then
 parses it with the same ``SweepParser`` the live source uses, so the whole
 ingest path is exercised.
 
-Emitters (all additive in the linear power domain) are reusable by
-``rf_hybrid`` to overlay drones on the live HackRF noise floor.
+Test-only: used by the test suite to drive the classifiers with known signals.
+The application itself never imports this module.
 """
 
 from __future__ import annotations

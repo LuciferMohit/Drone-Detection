@@ -1,27 +1,43 @@
-# Dual-Sensor Drone Detector - Phase 1 settings
-# Any value can be overridden on the command line (see `python main.py --help`).
-
-mode: sim              # sim | hybrid | live
+# Dual-Sensor Drone Detector - Phase 1 settings (real sensors only)
+# Any value can be overridden on the command line (see `python main.py --help`)
+# or with an overlay file, e.g. `--overlay config/pi.yaml` on the Raspberry Pi.
 autostart: true        # start sensors immediately on launch
 
 rf:
   enabled: true
+  # hackrf_sweep -N: sweeps on one band before switching to the next.  Each switch
+  # closes/re-opens the HackRF over USB (dead time), so a longer dwell (~1.5-2 s at
+  # 60) loses less air time; the trade-off is a longer gap before the other band is
+  # seen again.  Must be >= 1.
+  sweeps_per_band: 60
+
+  # Raw flight recorder: copies hackrf_sweep output to recordings/raw_sweep_*.csv.gz
+  # for offline replay (scripts/replay_sweep.py).  Also: --record-raw DIR.
+  # Roughly 100 MB/hour gzipped (depends on sweep rate), so the 1 GB cap keeps ~10 h;
+  # the oldest files are deleted so the total never exceeds record_max_total_mb.
+  record_raw_enabled: false
+  record_raw_dir: recordings
+  record_raw_gzip: true
+  record_max_file_mb: 50        # start a new file after this size
+  record_max_total_mb: 1024     # delete oldest recordings above this total
   bands:
     - { name: "2.4", start_mhz: 2400, stop_mhz: 2485, fhss: true, vtx: false }
-    - { name: "5.8", start_mhz: 5725, stop_mhz: 5875, fhss: true, vtx: true }
+    # 5645-5945 MHz covers every common 5.8 GHz FPV video channel: Band E (E4 5645 ...
+    # E8 5945), Raceband R1-R8 (5658-5917), A/B/F.  A 5725-5875 window misses R1/R2/R7/R8.
+    # 300 MHz = 15 hackrf_sweep tuning steps per sweep (2.4 GHz: 5).
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true }
     # TBS Crossfire / 900 MHz ExpressLRS.  Off by default: needs a 900 MHz-capable
     # antenna, and in India the GSM-900 uplink (890-915 MHz) is a frequency-hopping
     # phone signal that can look like a drone control link - keep stop_mhz <= 890
     # unless you have tested your site.  India's licence-free band is 865-867 MHz.
     - { name: "0.9", start_mhz: 850, stop_mhz: 890, fhss: true, vtx: false, enabled: false }
 
-  hackrf:                       # used by live + hybrid
+  hackrf:
     binary: hackrf_sweep
     bin_width_hz: 500000        # -w
     lna_gain: 32                # -l  (0-40, steps of 8)
     vga_gain: 32                # -g  (0-62, steps of 2)
     amp: 0                      # -a  (RF amp OFF)
-    sweeps_per_burst: 20        # -N  sweeps per band before switching band
     serial: null                # -d  optional HackRF serial number
     bias_tee: false             # -p 1: power a mast-mounted LNA through the coax (3.3 V!)
 
@@ -56,20 +72,10 @@ rf:
     max_width_std_mhz: 2.5      # partially-caught Wi-Fi packets change apparent width
     gap_bins: 1
 
-  hybrid:
-    relative_power: true        # scale injected drones to your live noise floor
-
-  simulator:                    # used by sim + hybrid
-    sweep_rate_hz: 10           # sweeps per second, per band
-    noise_floor_dbm: -98.0
-    noise_sigma_db: 2.5
-    seed: null
-
 wifi:
   enabled: true
   interface: wlan0
-  auto_monitor: true            # live: switch wlan0 to monitor mode, restore normal Wi-Fi on exit
-  hybrid_source: sim            # hybrid mode Wi-Fi: "sim" (no root) or "live" (sniffer + injectable sim)
+  auto_monitor: true            # switch the interface to monitor mode, restore normal Wi-Fi on exit (needs root)
   channels_24: [1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13]   # 1/6/11 scanned first
   channels_5: [36, 40, 44, 48, 149, 153, 157, 161, 165]
   dwell_s: 0.25
@@ -77,8 +83,20 @@ wifi:
   extra_ssid_prefixes: []
 
 engine:
-  rf_hold_s: 5.0                # RF detection stays active this long after last sighting
+  # RF detection stays active this long after its last sighting.  Must be longer than
+  # the time the HackRF spends on the OTHER band before it returns (sweeps_per_band
+  # 60-80 with the 300 MHz 5.8 GHz band -> ~3.7-4.6 s worst case, plus up to 1.5 s to
+  # re-detect), or a real 2.4 GHz detection expires while 5.8 GHz is being scanned.
+  # Startup warns if it is too short; the dashboard shows the measured revisit time.
+  rf_hold_s: 8.0
   wifi_hold_s: 20.0             # longer: channel hopping means beacons are seen intermittently
+  # Detections whose key starts with one of these only raise the amber
+  # "POSSIBLE DRONE (UNCONFIRMED)" state - no buzzer.  A narrowband 2.4/5.8 GHz
+  # hopper is indistinguishable from Bluetooth (phone <-> smartwatch, earbuds),
+  # wireless keyboards/mice etc. at hackrf_sweep resolution.  The red alarm
+  # needs a strong detection: 5.8 GHz VTX, drone Wi-Fi (OUI/SSID) or Remote ID.
+  # Set to [] to make FHSS alone trigger the red alarm again.
+  weak_key_prefixes: ["RF:FHSS:"]
 
 alerts:
   sound: true
@@ -86,13 +104,51 @@ alerts:
   repeat_s: 3.0
   players: [pw-play, paplay, aplay]
 
+gpio:                           # Raspberry Pi outputs (alerts/gpio_alert.py); see docs/HARDWARE_PI.md
+  enabled: false                # turned on by config/pi.yaml
+  # Relay polarity.  Most 1-channel 5 V optocoupler relay boards are LOW-level
+  # trigger: IN pulled LOW = relay ON  ->  false.  Check with scripts/gpio_selftest.py.
+  relay_active_high: false
+  relay_mode: steady            # steady | slow_pulse (on/off every relay_pulse_s)
+  relay_pulse_s: 1.0            # >= 1.0 s - never rapid-pulse a mechanical relay
+  # Direct buzzer on the buzzer pin (via an NPN transistor ONLY).  Off by default so
+  # GPIO23 is never driven into a high-draw buzzer such as the 2510 by accident -
+  # that one belongs behind the relay.
+  enable_direct_buzzer: false
+  buzzer_active_high: true
+  pins:                         # BCM numbers; null = not connected
+    green: 17                   # physical pin 11
+    amber: 27                   # physical pin 13
+    red: 22                     # physical pin 15
+    buzzer: 23                  # physical pin 16 (only used if enable_direct_buzzer)
+    relay: 24                   # physical pin 18 -> relay IN (switches the 2510 buzzer)
+
 dashboard:
   enabled: true
   host: 127.0.0.1
   port: 8080
+  # Access token for the control buttons (START/STOP/RECALIBRATE/MUTE/RECORD).
+  # Blank = no auth (fine on 127.0.0.1).  The DRONE_DETECTOR_TOKEN environment
+  # variable overrides this - prefer it, so the token is not in a git-tracked file.
+  auth_token: ""
+
+whitelist:
+  # Friendly drones (config/whitelist.json): shown as FRIENDLY in the table and CSV log,
+  # never raise the banner or the buzzer/relay.  Edited from the dashboard (Whitelist
+  # buttons) or by hand.  A second, unwhitelisted drone still alarms normally.
+  enabled: true
+  path: config/whitelist.json
+  rf_mask_half_width_mhz: 15    # one-click whitelist of a VTX masks centre +/- this
+
+health:
+  rf_stale_after_s: 10.0        # "RF STALE" if no HackRF sweep for this long
+  min_free_mb: 500              # warn when the log/recording partition has less free
+  cpu_hot_c: 80.0               # Pi 4 starts throttling at 80 C
 
 logging:
   csv: true                     # logs/detections_YYYY-MM-DD.csv
+  max_days: 30                  # delete detection logs older than this (checked at daily rollover)
+  max_total_mb: 256             # and keep the logs/ CSVs under this total
   directory: logs
 
 status_interval_s: 5.0          # terminal status line period

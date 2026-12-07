@@ -1,0 +1,42 @@
+# Installed by deploy/pi/setup.sh (@APP_DIR@ and @USER@ are filled in there).
+# Edit the installed copy with:  sudo systemctl edit --full drone-detector
+#
+# Runs HackRF + GPIO as your normal user.  To also use a monitor-mode Wi-Fi
+# adapter (wifi.enabled: true in config/pi.yaml) the detector must run as root:
+# change User= to root, then  sudo systemctl daemon-reload && sudo systemctl restart drone-detector
+[Unit]
+Description=Drone detector (HackRF + GPIO alerts)
+After=network-online.target
+Wants=network-online.target
+# Give up restarting after 10 crashes in 5 minutes (e.g. a broken config) instead of looping forever.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=@USER@
+SupplementaryGroups=plugdev gpio
+WorkingDirectory=@APP_DIR@
+# DRONE_DETECTOR_TOKEN=... (dashboard access token), created by setup.sh.  "-" = optional.
+EnvironmentFile=-/etc/drone-detector.env
+# Creates /var/lib/drone-detector owned by User= (used by the site-test recording line below).
+StateDirectory=drone-detector
+
+# --- Pick ONE ExecStart ------------------------------------------------------
+# Normal operation (hoppers alone = amber):
+ExecStart=@APP_DIR@/.venv/bin/python -u main.py --overlay config/pi.yaml
+# Clean-site field test (hoppers alone = RED, RF only) + raw sweep recording:
+#ExecStart=@APP_DIR@/.venv/bin/python -u main.py --overlay config/pi.yaml --overlay config/site_test.yaml --record-raw /var/lib/drone-detector/raw
+# -----------------------------------------------------------------------------
+
+Restart=on-failure
+RestartSec=3
+# Stop: SIGINT goes to main.py only (KillMode=mixed); it stops hackrf_sweep itself, drives
+# every GPIO output (relay/2510 buzzer included) OFF and closes the recording.  Anything
+# still alive after TimeoutStopSec is SIGKILLed.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

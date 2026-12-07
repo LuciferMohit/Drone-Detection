@@ -1,0 +1,257 @@
+DUAL-SENSOR DRONE DETECTOR - ARCHITECTURE, ISSUES AND FUTURE DIRECTION
+=======================================================================
+Project folder : drone_detector/
+Repository     : https://github.com/LuciferMohit/Drone-Detection
+Status         : Phase 1 (vicinity detection). Runs on the laptop; Raspberry Pi 4B
+                 deployment kit written but not yet tested on real Pi hardware.
+
+
+1. WHAT IT DOES
+---------------
+Watches the air for drones with two independent sensors and raises an alert when one
+comes near:
+
+  * RF sensor   - HackRF One running `hackrf_sweep`. Looks at the 2.4 GHz and 5.8 GHz
+                  bands for drone control links (frequency hoppers) and video
+                  downlinks (wide, steady 10-40 MHz blocks).
+  * Wi-Fi sensor- A Wi-Fi card in monitor mode (laptop Intel card, or a USB adapter on
+                  the Pi). Recognises drones by manufacturer MAC prefix (OUI), network
+                  name (SSID: TELLO-, DJI-, Parrot...) and ASTM F3411 Remote ID beacons.
+
+Output: a web dashboard (banner + tables), terminal messages, a laptop buzzer or Pi GPIO
+LEDs/buzzer/siren relay, and a daily CSV log (logs/detections_YYYY-MM-DD.csv).
+
+The application only uses real hardware. Signal simulators exist only inside
+tests/simulators/ to drive the automated tests.
+
+
+2. ARCHITECTURE (LAYERS)
+------------------------
+
+   +-------------------+        +-------------------+
+   |  HackRF One       |        |  Wi-Fi card       |
+   |  (hackrf_sweep)   |        |  (monitor mode)   |
+   +---------+---------+        +---------+---------+
+             | CSV power bins             | 802.11 frames
+             v                            v
+   sources/hackrf_live.py        sources/wifi_live.py          <- SOURCES (hardware)
+   sources/hackrf_csv.py         (monitor mode + channel hop
+   (CSV -> SweepFrame)            + Scapy sniffer)
+             |  SweepFrame                |  (timestamp, packet)
+             v                            v
+   core/rf_classifier.py         core/wifi_classifier.py       <- CLASSIFIERS
+   (baseline, FHSS, VTX)         (OUI, SSID, Remote ID)
+             |  RFDetection               |  WiFiHit
+             +-------------+--------------+
+                           v
+                core/detector_engine.py                        <- FUSION / STATE
+                (active detections, hold timers,
+                 weak vs strong, CLEAR/POSSIBLE/ALERT)
+                           |
+        +------------------+-------------------+------------------+
+        v                  v                   v                  v
+  alerts/desktop_alert  alerts/gpio_alert  alerts/csv_logger  ui/web_dashboard  <- OUTPUTS
+  (console + speaker)   (Pi LEDs, buzzer,  (daily CSV)        (http :8080,
+                         siren relay)                          polls every 0.5 s)
+
+   main.py ties it together: loads config/settings.yaml (+ optional --overlay such as
+   config/pi.yaml), builds sources and sinks, runs one thread per sensor, and ticks the
+   engine every 0.25 s.
+
+Key rule: core/ never imports hardware code. Sources produce data, core decides,
+alerts/ui display. Every boundary is a small dataclass in core/models.py
+(SweepFrame, WiFiHit, RFDetection, DetectionEvent). That is why the same detection
+code runs on the laptop, on the Pi, and in the tests.
+
+
+3. HOW IT WORKS (STEP BY STEP)
+------------------------------
+
+3.1 RF path
+  1. hackrf_live.py runs `hackrf_sweep -f 2400:2485 -w 500000 -l 32 -g 32 -a 0 -N 60`,
+     then the same for 5645:5945 (all 5.8 GHz FPV channels: Band E, Raceband R1-R8, A/B/F),
+     alternating forever (one HackRF, time-sliced bands).
+     -N comes from rf.sweeps_per_band (default 60, ~1.5-2 s per band; each band switch
+     re-opens the USB device, so longer dwells waste less time). stop()/Ctrl+C kills the
+     running sweep at once. If the HackRF is unplugged it reports the error and retries
+     every 2 s.
+  2. hackrf_csv.py turns the CSV lines into one SweepFrame per pass: an array of power
+     values on a fixed 500 kHz grid (170 bins for 2.4 GHz, 600 for 5.8 GHz).
+  3. rf_classifier.py, per band:
+       a. Baseline: first 8 s = calibration. Learns per-bin median and 90th percentile
+          (p90) of the noise. Afterwards slowly tracks drift on bins that are not spiking.
+       b. FHSS detector (control links): narrow spikes (1-4 bins) more than 12 dB above
+          p90. If, within 1.5 s, they land on >= 6 different centres > 3 MHz apart, the
+          band contains a frequency hopper. Wi-Fi is rejected by masking any 20 MHz
+          channel that showed a wide burst in the same sweep; fixed carriers are
+          rejected if the same bin spikes in > 30 % of recent sweeps.
+       c. VTX detector (video): smooth the excess-over-p90 with a 2.5 MHz moving average,
+          find flat blocks 10-40 MHz wide, track them across sweeps. A block present in
+          > 70 % of the last 20 sweeps with steady power and width = video transmitter.
+          (Bursty 5 GHz Wi-Fi fails the duty-cycle and stability tests.)
+
+3.2 Wi-Fi path
+  1. wifi_live.py switches the interface to monitor mode (NetworkManager released,
+     restored on exit), hops channels 1/6/11 first then the rest + 5 GHz (0.25 s each),
+     and sniffs with Scapy. Needs root.
+  2. wifi_classifier.py checks every management frame for:
+       OUI      - transmitter/BSSID MAC prefix in the drone vendor list (DJI/Ryze,
+                  Parrot, Autel, ...; extendable in settings.yaml)
+       SSID     - drone naming patterns (TELLO-, DJI-, Mavic, Anafi, ...)
+       RemoteID - vendor IE starting FA 0B BC 0D, decoded (ID, position, altitude)
+
+3.3 Fusion and alert levels (core/detector_engine.py)
+  * Every detection gets a key (e.g. RF:FHSS:2.4, RF:VTX:5.8:5800, WIFI:<mac>).
+    Repeats update the same entry; it expires 8 s (RF) / 20 s (Wi-Fi) after last seen.
+  * Detections are WEAK or STRONG:
+       WEAK   = RF:FHSS:*  (a hopper; Bluetooth looks identical)
+       STRONG = 5.8 GHz VTX, drone Wi-Fi (OUI/SSID), Remote ID
+  * Banner states:
+       CALIBRATING                  first ~8 s
+       CLEAR (SCANNING)             nothing active                         green
+       POSSIBLE DRONE (UNCONFIRMED) only weak detections, NO buzzer         amber
+       DRONE IN VICINITY!           at least one strong detection, buzzer  red
+       DEGRADED (RF STALE)          one of two sensors dead, other scanning dashed amber
+       SENSORS OFFLINE              every enabled sensor dead/stale        dashed red
+       STOPPED
+  * Sinks are told: on_possible (weak), on_detection (strong -> alarm),
+    on_downgrade (strong gone, weak remains -> alarm off, amber), on_clear.
+  * Which keys are weak is configurable: engine.weak_key_prefixes in settings.yaml
+    ([] = hoppers alone sound the red alarm again).
+
+3.4 Threads
+  RF thread (HackRF reader + classifier), one Wi-Fi thread, a channel-hopper thread,
+  the dashboard HTTP server thread, an alarm-sound thread, and the main loop. The engine
+  is protected by a re-entrant lock, so sensors can feed it concurrently.
+
+
+4. FILE MAP
+-----------
+  main.py                     entry point, CLI flags, App controller
+  config/settings.yaml        all tunables (bands, thresholds, gains, channels, GPIO pins)
+  config/pi.yaml              Raspberry Pi overlay (GPIO on, LAN dashboard, Wi-Fi off)
+  config/site_test.yaml       clean-site RF field test: hoppers -> RED, 80 sweeps/band
+  core/models.py              shared dataclasses
+  core/rf_classifier.py       baseline + FHSS + VTX detectors
+  core/wifi_classifier.py     OUI / SSID / Remote ID
+  core/detector_engine.py     fusion, hold timers, weak/strong levels, state, recalibrate()
+  core/whitelist.py           friendly-drone whitelist (config/whitelist.json) + engine filter
+  core/health.py              RF sweeps/s + stale check, CPU temperature, free disk
+  sources/base.py             RFSource / WiFiSource interfaces
+  sources/hackrf_live.py      hackrf_sweep subprocess, band time-slicing, retry
+  sources/hackrf_csv.py       hackrf_sweep CSV parser
+  sources/raw_recorder.py     raw sweep flight recorder (rotating, size-capped files)
+  sources/wifi_live.py        monitor mode, channel hopper, sniffer
+  alerts/desktop_alert.py     console + speaker alarm
+  alerts/gpio_alert.py        Pi LEDs (GPIO17/27/22), relay (24) -> 2510 buzzer, optional direct buzzer (23)
+  scripts/gpio_selftest.py    step-by-step LED/relay/buzzer bring-up test (--pin-factory mock on a laptop)
+  alerts/csv_logger.py        daily CSV log with retention (max_days / max_total_mb)
+  scripts/replay_sweep.py     replay a raw recording through parser -> classifier -> engine
+  ui/web_dashboard.py         dashboard (stdlib http.server): token auth, field controls, health bar
+  deploy/pi/setup.sh          Pi installer (apt packages, groups, venv, service)
+  deploy/pi/drone-detector.service   systemd unit
+  docs/HARDWARE_PI.md         parts list, wiring, bring-up checklist
+  tests/                      96 pytest tests; tests/simulators/ = test-only generators;
+                              fake_hackrf_sweep.py = stand-in hackrf_sweep binary
+
+  Run:  .venv/bin/python main.py --no-wifi        (HackRF only, no root)
+        .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site_test.yaml
+                                                  (Pi, clean-site test; overlays apply in order)
+        sudo .venv/bin/python main.py             (HackRF + Wi-Fi)
+        .venv/bin/python -m pytest                (tests)
+
+
+5. KNOWN ISSUES AND LIMITATIONS
+-------------------------------
+Detection accuracy
+  I1. Bluetooth vs drone control link (most important).
+      hackrf_sweep only gives power per 500 kHz bin a few times a second. A phone <->
+      smartwatch Bluetooth link, earbuds, wireless mice and an ExpressLRS/DJI control
+      link all look like "narrow spikes hopping across 2400-2480 MHz". Confirmed on
+      your laptop: the watch link triggered the old red alarm. Current workaround:
+      hoppers alone are only amber. Consequence: a drone with ONLY a control link (no
+      5.8 GHz video, no drone Wi-Fi, no Remote ID) never goes red.
+  I2. Modern DJI drones (Mini, Air, Mavic with OcuSync / O3 / O4) are poorly covered.
+      They do not use normal Wi-Fi, their video hops channel/bandwidth so the VTX tracker
+      may not lock, and their Remote ID is sent via Wi-Fi NAN / Bluetooth, which are not
+      decoded. Likely result: amber at best. Needs a test with a real DJI drone.
+  I3. 900 MHz links (TBS Crossfire, ELRS 900) are not watched by default; the optional
+      850-890 MHz band needs a 900 MHz antenna and can be fooled by GSM-900 phones.
+  I4. Calibration learns "the environment" in the first 8 s. If a drone (or a strong
+      Bluetooth device) is already transmitting at start-up, it is partly learned as
+      background and detection is weakened until the baseline drifts.
+  I5. RF "RSSI" values are uncalibrated hackrf_sweep dB, not true dBm. There is no range
+      or direction estimate - only "something is near".
+  I6. One HackRF sweeps two bands in turn, so each band is seen about half the time;
+      VTX confirmation takes ~1.5 s, FHSS ~1-2 s.
+
+Validation
+  I7. No real drone recordings yet (the recorder and replay script now exist:
+      --record-raw DIR, scripts/replay_sweep.py - they just need field sessions). The detector thresholds were tuned against
+      simulated signals whose shapes are educated guesses, plus your real background.
+      True detection rate and range against real drones are unknown.
+  I8. The Raspberry Pi kit (GPIO, setup.sh, systemd service) is only tested with a fake
+      GPIO library and syntax checks - not on a real Pi with real wiring.
+
+Operation / security
+  I9.  (Fixed) Dashboard controls need a token (dashboard.auth_token or
+       DRONE_DETECTOR_TOKEN; Bearer header or HttpOnly/SameSite=Strict login cookie).
+       setup.sh generates one on the Pi. Read-only views (banner, status) stay open;
+       the app warns at startup if it listens on the network with no token.
+  I14. (Fixed) Dead/stale sensors never show CLEAR. The app reports sensor liveness to
+       the engine every 0.25 s (engine.set_sensor_health): all enabled sensors dead
+       (e.g. RF-only and no HackRF sweep for 10 s) -> "SENSORS OFFLINE", green LED off,
+       amber LED blinking, relay/buzzer off; one of two dead -> "DEGRADED (RF STALE)"
+       while the other keeps scanning (a Wi-Fi drone still goes RED). Recovers to
+       CLEAR / CALIBRATING by itself when sweeps resume. engine.rf_hold_s raised to
+       8 s (> worst band revisit ~3.7 s, 4.6 s with site_test, + 1.5 s re-detection;
+       conservative estimate after widening 5.8 GHz to 5645-5945); the health bar measures
+       the real revisit gap and warns if it reaches rf_hold_s.
+
+
+6. FUTURE DIRECTION (SUGGESTED ORDER)
+-------------------------------------
+  Phase 1.5 - finish and prove what exists
+    F1. Bring up the Pi 4B with the HackRF using docs/HARDWARE_PI.md (checklist 1-10).
+        Disable the Pi's onboard Bluetooth; HackRF on a USB 2.0 port with an extension.
+    F2. Record real signals: your phone/watch Bluetooth, nearby Wi-Fi, and at least one
+        real drone or ELRS transmitter (and DJI if possible). Turn the recordings into
+        regression tests so tuning is based on real data, not simulation.
+    F3. Field test: distance at which each drone type is detected, false-alarm count per
+        hour at your site. Write the numbers into the README.
+    F4. Dashboard login (or at least a token) and bind only to the LAN interface.
+
+  Phase 2 - fix the real accuracy problems
+    F5. IQ-based hopper classification (fixes I1). Keep hackrf_sweep as the fast first
+        pass; when a hopper appears, switch the HackRF briefly to `hackrf_transfer` and
+        capture ~100 ms of raw IQ from that 20 MHz chunk. Then classify bursts by:
+          - timing   : strictly periodic packet rate (ELRS 50-500 Hz) vs Bluetooth slots
+                       (625 us) / BLE connection events
+          - modulation: LoRa chirps (ELRS) are easy to spot
+          - decoding : if it decodes as a valid Bluetooth/BLE packet (access address +
+                       CRC), it is definitely not a drone
+        Only a confirmed non-Bluetooth periodic hopper goes red.
+    F6. DJI DroneID / OcuSync detection from IQ (fixes most of I2). DJI drones broadcast
+        a DroneID packet (serial, position, home point) that can be demodulated from IQ.
+    F7. Remote ID over Bluetooth LE and Wi-Fi NAN. A passive BLE scanner (scanning does
+        not transmit) on a USB dongle placed away from the HackRF.
+    F8. Wi-Fi sensor on the Pi with a monitor-mode USB adapter (MT7612U / MT7921AU) on a
+        powered hub; run only the capture part with root privileges.
+
+  Phase 3 - make it a product
+    F9.  Friendly-drone whitelist (by MAC / Remote ID / DroneID serial).
+    F10. Notifications: Telegram / SMS / email on red alerts, with the CSV row attached.
+    F11. Health watchdog: alert if HackRF frames stop, the Pi throttles, or the SD card
+         fills; log rotation.
+    F12. Multiple sensor nodes reporting to one dashboard; with 2-3 nodes, rough
+         direction / location from signal strength, and directional antennas for range.
+    F13. Second SDR (or a faster one) so 2.4 and 5.8 GHz are watched continuously
+         instead of taking turns.
+
+
+7. ONE-LINE SUMMARY
+-------------------
+Sensors (HackRF + Wi-Fi) -> classifiers (FHSS / VTX / OUI / SSID / Remote ID) -> engine
+(weak = amber, strong = red) -> outputs (dashboard, buzzer/GPIO, CSV). Biggest open
+problem: telling Bluetooth from drone control links, which needs raw IQ analysis and
+real drone recordings.

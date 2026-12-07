@@ -1,8 +1,13 @@
 """Live HackRF One source: runs ``hackrf_sweep`` as a subprocess, one band at a time.
 
 Band time-slicing (per spec): never pass several ``-f`` ranges to one process.
-Instead run ``hackrf_sweep -f <band> -N <sweeps_per_burst>`` for each enabled
+Instead run ``hackrf_sweep -f <band> -N <sweeps_per_band>`` for each enabled
 band in turn, forever.  Raw IQ never enters Python - only the CSV power bins.
+
+``sweeps_per_band`` (config ``rf.sweeps_per_band``, default 60) sets how long the
+HackRF dwells on a band: every band switch closes and re-opens the USB device,
+which costs dead time, so longer dwells waste less air time.  ``stop()`` never
+waits for the ``N`` sweeps to finish: it terminates the running process at once.
 
 Failure handling:
 * ``hackrf_sweep`` missing      -> fatal, clear install hint (``sudo pacman -S hackrf``)
@@ -31,13 +36,17 @@ class HackRFNotInstalled(RuntimeError):
     pass
 
 
+DEFAULT_SWEEPS_PER_BAND = 60
+
+
 class HackRFLive(RFSource):
     name = "hackrf"
 
     def __init__(self, bands: list[BandConfig], binary: str = "hackrf_sweep",
                  bin_width_hz: float = 500_000, lna_gain: int = 32, vga_gain: int = 32,
-                 amp: int = 0, sweeps_per_burst: int = 20, serial: Optional[str] = None,
-                 bias_tee: bool = False, retry_s: float = 2.0, extra_args: Optional[list[str]] = None,
+                 amp: int = 0, sweeps_per_band: int = DEFAULT_SWEEPS_PER_BAND,
+                 serial: Optional[str] = None, bias_tee: bool = False, retry_s: float = 2.0,
+                 extra_args: Optional[list[str]] = None, sweeps_per_burst: Optional[int] = None,
                  **_ignored):
         super().__init__()
         self.bands = bands
@@ -46,12 +55,16 @@ class HackRFLive(RFSource):
         self.lna_gain = int(lna_gain)
         self.vga_gain = int(vga_gain)
         self.amp = 1 if amp else 0
-        self.sweeps_per_burst = int(sweeps_per_burst)
+        # ``sweeps_per_burst`` is the old name (rf.hackrf.sweeps_per_burst); still accepted.
+        self.sweeps_per_band = int(sweeps_per_band if sweeps_per_burst is None else sweeps_per_burst)
         self.serial = serial
         self.bias_tee = bool(bias_tee)
         self.retry_s = retry_s
         self.extra_args = list(extra_args or [])
         self._parsers = {b.name: SweepParser(b) for b in bands}
+        # Optional flight recorder (sources/raw_recorder.py): every stdout line is
+        # copied to it unchanged.  Duck-typed: anything with write_line(str).
+        self.recorder = None
         self._proc: Optional[subprocess.Popen] = None
         self._proc_lock = threading.Lock()
         self._stderr: deque[str] = deque(maxlen=30)
@@ -66,6 +79,9 @@ class HackRFLive(RFSource):
             raise ValueError(f"hackrf lna_gain must be 0-40 in steps of 8 (got {self.lna_gain})")
         if self.vga_gain not in range(0, 63, 2):
             raise ValueError(f"hackrf vga_gain must be 0-62 in steps of 2 (got {self.vga_gain})")
+        if self.sweeps_per_band < 1:
+            # -N 0 means "sweep forever" to hackrf_sweep: the other bands would never be scanned.
+            raise ValueError(f"rf.sweeps_per_band must be >= 1 (got {self.sweeps_per_band})")
 
     def resolve_binary(self) -> str:
         path = shutil.which(self.binary)
@@ -79,7 +95,7 @@ class HackRFLive(RFSource):
         hi = int(math.ceil(band.stop_mhz))
         cmd = [self.binary, "-f", f"{lo}:{hi}", "-w", str(self.bin_width_hz),
                "-l", str(self.lna_gain), "-g", str(self.vga_gain), "-a", str(self.amp),
-               "-N", str(self.sweeps_per_burst)]
+               "-N", str(self.sweeps_per_band)]
         if self.serial:
             cmd += ["-d", str(self.serial)]
         if self.bias_tee:
@@ -103,8 +119,11 @@ class HackRFLive(RFSource):
         with self._proc_lock:
             if self.stopped:
                 return
+            # Own session: a terminal Ctrl+C (SIGINT to the foreground process group)
+            # must not kill hackrf_sweep behind our back - stop() terminates it cleanly.
             self._proc = subprocess.Popen(self.command(band), stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, text=True, bufsize=1)
+                                          stderr=subprocess.PIPE, text=True, bufsize=1,
+                                          start_new_session=True)
             proc = self._proc
         t_err = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
         t_err.start()
@@ -114,6 +133,9 @@ class HackRFLive(RFSource):
             for line in proc.stdout:
                 if self.stopped:
                     break
+                rec = self.recorder
+                if rec is not None:
+                    rec.write_line(line)
                 frame = parser.feed(line)
                 if frame is not None:
                     produced += 1

@@ -2,3 +2,4 @@ numpy==2.5.5
 pytest==9.2.0
 PyYAML==6.0.4
 scapy==2.8.0
+gpiozero==2.0.1.post3   # tests: mock pins (the Pi uses apt python3-gpiozero)

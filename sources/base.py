@@ -14,8 +14,6 @@ from typing import Any, Iterator
 
 from core.models import SweepFrame
 
-INJECT_KINDS = ("fhss", "vtx", "tello", "wifi_noise", "remote_id")
-
 
 class _Stoppable:
     def __init__(self) -> None:
@@ -38,12 +36,6 @@ class RFSource(_Stoppable, ABC):
     def frames(self) -> Iterator[SweepFrame]:
         """Yield frames until ``stop()`` is called (or the source ends)."""
 
-    def supports_injection(self) -> bool:
-        return False
-
-    def inject(self, kind: str, duration_s: float | None = None) -> bool:
-        return False
-
     def status(self) -> dict[str, Any]:
         return {}
 
@@ -56,12 +48,6 @@ class WiFiSource(_Stoppable, ABC):
     @abstractmethod
     def packets(self) -> Iterator[tuple[float, Any]]:
         """Yield packets until ``stop()`` is called (or the source ends)."""
-
-    def supports_injection(self) -> bool:
-        return False
-
-    def inject(self, kind: str, duration_s: float | None = None) -> bool:
-        return False
 
     def status(self) -> dict[str, Any]:
         return {}

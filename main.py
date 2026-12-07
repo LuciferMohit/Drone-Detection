@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Dual-Sensor (Wi-Fi + RF) Drone Detector - Phase 1 entry point.
 
-    python main.py                       # sim mode (default from settings.yaml)
-    python main.py --mode hybrid         # live HackRF noise floor + simulated drones
-    sudo .venv/bin/python main.py --mode live --iface wlan0mon
+Real sensors only: a HackRF One (``hackrf_sweep``) and, optionally, a Wi-Fi
+adapter in monitor mode.  There is no simulation in the application; the
+simulators used by the test suite live in ``tests/simulators/``.
+
+    .venv/bin/python main.py --no-wifi                 # HackRF only, no root needed
+    sudo .venv/bin/python main.py --iface wlan1        # HackRF + Wi-Fi monitor mode
+    .venv/bin/python main.py --overlay config/pi.yaml  # Raspberry Pi settings on top
 """
 
 from __future__ import annotations
@@ -23,15 +27,24 @@ import yaml
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
+from alerts.base import AlertSink, MultiSink  # noqa: E402
 from alerts.desktop_alert import DesktopAlert  # noqa: E402
 from core.detector_engine import DetectorEngine  # noqa: E402
 from core.models import BandConfig  # noqa: E402
-from sources.base import INJECT_KINDS, RFSource, WiFiSource  # noqa: E402
+from sources.base import RFSource, WiFiSource  # noqa: E402
 
 
 def load_config(path: str) -> dict[str, Any]:
     with open(path) as fh:
         return yaml.safe_load(fh) or {}
+
+
+def deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """Recursively overlay ``over`` onto ``base`` (dicts merge, everything else replaces)."""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
 
 
 def build_bands(cfg: dict[str, Any]) -> list[BandConfig]:
@@ -41,35 +54,115 @@ def build_bands(cfg: dict[str, Any]) -> list[BandConfig]:
             for b in cfg["rf"]["bands"] if b.get("enabled", True)]
 
 
+def hackrf_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Arguments for ``HackRFLive``: ``rf.hackrf`` plus ``rf.sweeps_per_band``.
+
+    The old ``rf.hackrf.sweeps_per_burst`` key is still honoured when
+    ``rf.sweeps_per_band`` is not set.
+    """
+    from sources.hackrf_live import DEFAULT_SWEEPS_PER_BAND
+    hk = dict(cfg["rf"].get("hackrf") or {})
+    legacy = hk.pop("sweeps_per_burst", None)
+    n = cfg["rf"].get("sweeps_per_band")
+    hk["sweeps_per_band"] = int(n if n is not None else legacy if legacy is not None else DEFAULT_SWEEPS_PER_BAND)
+    return hk
+
+
+def resolve_path(d: str) -> str:
+    return d if os.path.isabs(d) else os.path.join(ROOT, d)
+
+
+def build_recorder(cfg: dict[str, Any]):
+    """The raw sweep recorder (always built when RF is on, so it can be toggled live)."""
+    rf = cfg["rf"]
+    if not rf.get("enabled", True):
+        return None
+    from sources.raw_recorder import RawSweepRecorder
+    return RawSweepRecorder(resolve_path(str(rf.get("record_raw_dir", "recordings"))),
+                            max_file_mb=float(rf.get("record_max_file_mb", 50)),
+                            max_total_mb=float(rf.get("record_max_total_mb", 1024)),
+                            gzip_output=bool(rf.get("record_raw_gzip", True)))
+
+
+def estimated_band_revisit_s(cfg: dict[str, Any], step_s: float = 0.003, reopen_s: float = 0.5) -> float:
+    """Conservative time before the HackRF comes back to a band (worst band).
+
+    While one band waits, the HackRF dwells ``rf.sweeps_per_band`` sweeps on every
+    OTHER band; one sweep costs one ``hackrf_sweep`` 20 MHz tuning step per 20 MHz of
+    span (~2.75 ms per step measured with a real HackRF One; ``step_s`` = 3 ms for
+    margin), plus a USB re-open per band switch.  The live value is measured by
+    core/health.py (``band_revisit_s``) and shown/warned on the dashboard.
+    """
+    import math
+    bands = [b for b in cfg["rf"]["bands"] if b.get("enabled", True)]
+    if len(bands) < 2:
+        return 0.0
+    n = hackrf_kwargs(cfg)["sweeps_per_band"]
+    steps = {str(b["name"]): max(1, math.ceil((float(b["stop_mhz"]) - float(b["start_mhz"])) / 20.0))
+             for b in bands}
+    worst = 0.0
+    for name in steps:
+        wait = sum(n * k * step_s + reopen_s for other, k in steps.items() if other != name) + reopen_s
+        worst = max(worst, wait)
+    return round(worst, 2)
+
+
+def build_engine(cfg: dict[str, Any], bands: Optional[list[BandConfig]] = None) -> DetectorEngine:
+    eng = cfg.get("engine", {})
+    return DetectorEngine(
+        bands if bands is not None else build_bands(cfg),
+        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx")},
+        wifi_params=cfg["wifi"],
+        rf_hold_s=float(eng.get("rf_hold_s", 8.0)),
+        wifi_hold_s=float(eng.get("wifi_hold_s", 20.0)),
+        rf_enabled=bool(cfg["rf"].get("enabled", True)),
+        wifi_enabled=bool(cfg["wifi"].get("enabled", True)),
+        weak_key_prefixes=eng.get("weak_key_prefixes"),
+    )
+
+
 class App:
     """Owns sources, engine, alerts; implements the dashboard controller API."""
 
     def __init__(self, cfg: dict[str, Any]):
         self.cfg = cfg
-        self.mode: str = cfg.get("mode", "sim")
         self.bands = build_bands(cfg)
         self.rf_enabled = bool(cfg["rf"].get("enabled", True))
         self.wifi_enabled = bool(cfg["wifi"].get("enabled", True))
-        eng = cfg.get("engine", {})
-        self.engine = DetectorEngine(
-            self.bands,
-            rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx")},
-            wifi_params=cfg["wifi"],
-            rf_hold_s=float(eng.get("rf_hold_s", 5.0)),
-            wifi_hold_s=float(eng.get("wifi_hold_s", 20.0)),
-            rf_enabled=self.rf_enabled,
-            wifi_enabled=self.wifi_enabled,
-        )
+        self.engine = build_engine(cfg, self.bands)
         a = cfg.get("alerts", {})
-        self.alert = DesktopAlert(wav_path=a.get("wav_path", "/tmp/drone_alarm.wav"),
-                                  sound=bool(a.get("sound", True)), repeat_s=float(a.get("repeat_s", 3.0)),
-                                  players=a.get("players"))
+        sinks: list[AlertSink] = [DesktopAlert(wav_path=a.get("wav_path", "/tmp/drone_alarm.wav"),
+                                               sound=bool(a.get("sound", True)),
+                                               repeat_s=float(a.get("repeat_s", 3.0)),
+                                               players=a.get("players"))]
+        g = cfg.get("gpio", {})
+        if g.get("enabled", False):
+            from alerts.gpio_alert import gpio_alert_from_config
+            sinks.append(gpio_alert_from_config(g))
+        self.alert = MultiSink(sinks)
         self.engine.sinks.append(self.alert)
         log = cfg.get("logging", {})
         if log.get("csv", True):
             from alerts.csv_logger import CSVDetectionLogger
-            d = log.get("directory", "logs")
-            self.engine.listeners.append(CSVDetectionLogger(d if os.path.isabs(d) else os.path.join(ROOT, d)))
+            self.engine.listeners.append(CSVDetectionLogger(
+                resolve_path(str(log.get("directory", "logs"))),
+                max_days=log.get("max_days", 30), max_total_mb=log.get("max_total_mb", 256)))
+        self.recorder = build_recorder(cfg)
+        from core.whitelist import Whitelist, WhitelistFilter
+        wl = cfg.get("whitelist", {}) or {}
+        self.whitelist_half_width = float(wl.get("rf_mask_half_width_mhz", 15.0))
+        self.whitelist = Whitelist(resolve_path(str(wl.get("path", "config/whitelist.json")))) \
+            if wl.get("enabled", True) else None
+        if self.whitelist is not None:
+            self.engine.filters.append(WhitelistFilter(self.whitelist))
+        from core.health import HealthMonitor
+        h = cfg.get("health", {}) or {}
+        self.health_monitor = HealthMonitor(
+            resolve_path(str(log.get("directory", "logs"))),
+            stale_after_s=float(h.get("rf_stale_after_s", 10.0)),
+            min_free_mb=float(h.get("min_free_mb", 500.0)),
+            hot_c=float(h.get("cpu_hot_c", 80.0)),
+            rf_hold_s=self.engine.rf_hold_s)
 
         self._lock = threading.Lock()
         self.rf_source: Optional[RFSource] = None
@@ -78,42 +171,24 @@ class App:
         self.errors: list[str] = []
 
     # ------------------------------------------------------------------ #
-    # Source construction (live modules are imported lazily)
+    # Source construction (hardware modules are imported lazily)
     # ------------------------------------------------------------------ #
     def _make_rf(self) -> Optional[RFSource]:
         if not self.rf_enabled:
             return None
-        sim = self.cfg["rf"].get("simulator", {})
-        hk = self.cfg["rf"].get("hackrf", {})
-        if self.mode == "sim":
-            from sources.rf_simulator import RFSimulator
-            return RFSimulator(self.bands, sweep_rate_hz=float(sim.get("sweep_rate_hz", 10)),
-                               noise_floor_dbm=float(sim.get("noise_floor_dbm", -98)),
-                               noise_sigma_db=float(sim.get("noise_sigma_db", 2.5)), seed=sim.get("seed"))
         from sources.hackrf_live import HackRFLive
-        live = HackRFLive(self.bands, **hk)
-        if self.mode == "hybrid":
-            from sources.rf_hybrid import HybridRFSource
-            hy = self.cfg["rf"].get("hybrid", {})
-            return HybridRFSource(live, seed=sim.get("seed"),
-                                  sim_floor_dbm=float(sim.get("noise_floor_dbm", -98)),
-                                  relative_power=bool(hy.get("relative_power", True)))
-        return live
+        src = HackRFLive(self.bands, **hackrf_kwargs(self.cfg))
+        src.recorder = self.recorder
+        return src
 
     def _make_wifi(self) -> list[WiFiSource]:
         if not self.wifi_enabled:
             return []
         w = self.cfg["wifi"]
-        from sources.wifi_simulator import WiFiSimulator
-        if self.mode == "sim" or (self.mode == "hybrid" and w.get("hybrid_source", "sim") == "sim"):
-            return [WiFiSimulator(seed=self.cfg["rf"].get("simulator", {}).get("seed"))]
         from sources.wifi_live import WiFiLive
-        live = WiFiLive(interface=w.get("interface", "wlan0"), channels_24=w.get("channels_24"),
-                        channels_5=w.get("channels_5"), dwell_s=float(w.get("dwell_s", 0.25)),
-                        auto_monitor=bool(w.get("auto_monitor", True)))
-        if self.mode == "hybrid":
-            return [live, WiFiSimulator(background=False)]  # live sniffer + injectable intruders
-        return [live]
+        return [WiFiLive(interface=w.get("interface", "wlan0"), channels_24=w.get("channels_24"),
+                         channels_5=w.get("channels_5"), dwell_s=float(w.get("dwell_s", 0.25)),
+                         auto_monitor=bool(w.get("auto_monitor", True)))]
 
     # ------------------------------------------------------------------ #
     # Worker threads
@@ -123,6 +198,7 @@ class App:
             for frame in src.frames():
                 if src.stopped:
                     break
+                self.health_monitor.note_frame(frame.band.name)
                 self.engine.process_sweep(frame)
         except Exception as exc:  # noqa: BLE001
             self._error(f"RF sensor offline: {exc}")
@@ -168,10 +244,12 @@ class App:
             for ws in self.wifi_sources:
                 self._threads.append(threading.Thread(target=self._wifi_loop, args=(ws,),
                                                       name=ws.name, daemon=True))
+            if self.rf_source:
+                self.health_monitor.rf_started()
             for t in self._threads:
                 t.start()
-            print(f"[app] started in {self.mode.upper()} mode "
-                  f"(RF: {'on' if self.rf_source else 'off'}, Wi-Fi sources: "
+            print(f"[app] started "
+                  f"(RF: {'HackRF' if self.rf_source else 'off'}, Wi-Fi: "
                   f"{', '.join(s.name for s in self.wifi_sources) or 'off'})", flush=True)
 
     def stop(self) -> None:
@@ -184,28 +262,114 @@ class App:
                 ws.stop()
             for t in self._threads:
                 t.join(timeout=5)
+            self.health_monitor.rf_stopped()
             self.engine.stop()
             print("[app] stopped", flush=True)
+
+    # ---- raw sweep recording (toggled from CLI/config now, dashboard in Module 4) ----
+    def start_recording(self) -> Optional[str]:
+        if self.recorder is None:
+            return None
+        path = self.recorder.start()
+        print(f"[record] raw sweeps -> {path}", flush=True)
+        return str(path)
+
+    def stop_recording(self) -> None:
+        if self.recorder is not None and self.recorder.recording:
+            self.recorder.stop()
+            print("[record] raw recording stopped", flush=True)
+
+    def toggle_recording(self) -> Optional[bool]:
+        """Dashboard RECORD button.  Returns the new state, or None if RF is disabled."""
+        if self.recorder is None:
+            return None
+        if self.recorder.recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+        return self.recorder.recording
+
+    def check_sensor_health(self) -> str:
+        """Tell the engine which enabled sensors are alive (called every main-loop tick).
+
+        RF is alive while its thread runs and a sweep arrived within
+        ``health.rf_stale_after_s`` (an unplugged HackRF goes stale too);
+        Wi-Fi is alive while at least one sniffer thread runs.
+        """
+        if not self.engine.running:
+            return "ok"
+        alive = {t.name for t in self._threads if t.is_alive()}
+        rf_ok = None
+        if self.rf_enabled:
+            rf_ok = self.rf_source is not None and "rf" in alive and not self.health_monitor.rf_stale()
+        wifi_ok = None
+        if self.wifi_enabled:
+            wifi_ok = any(ws.name in alive for ws in self.wifi_sources)
+        return self.engine.set_sensor_health(rf_ok=rf_ok, wifi_ok=wifi_ok)
+
+    def recalibrate(self) -> bool:
+        """Re-learn the RF noise floor (~calibration_seconds).  False if nothing is running."""
+        if not self.engine.running or not self.engine.rf_enabled:
+            return False
+        self.engine.recalibrate()
+        print("[app] RF baseline reset - recalibrating", flush=True)
+        return True
+
+    def health(self) -> dict[str, Any]:
+        return self.health_monitor.snapshot()
+
+    # ---- friendly-drone whitelist (dashboard /api/whitelist) ----
+    def whitelist_entries(self) -> dict[str, Any]:
+        if self.whitelist is None:
+            return {"enabled": False}
+        return {"enabled": True, "entries": self.whitelist.entries(), "error": self.whitelist.load_error}
+
+    def whitelist_add(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """``{"key": <active detection key>}`` (one-click) or ``{"kind": ..., "value": ...}``."""
+        from core.whitelist import Whitelist, WhitelistError
+        if self.whitelist is None:
+            return 409, {"ok": False, "error": "whitelist disabled in settings"}
+        try:
+            if payload.get("key"):
+                with self.engine._lock:
+                    ev = self.engine.active.get(str(payload["key"]))
+                    sug = Whitelist.suggest(ev, self.whitelist_half_width) if ev is not None else None
+                if ev is None:
+                    return 404, {"ok": False, "error": "no active detection with that key"}
+                if sug is None:
+                    return 400, {"ok": False, "error": "this detection cannot be whitelisted "
+                                 "(a frequency hopper looks the same as Bluetooth)"}
+                kind, value = sug
+            else:
+                kind, value = str(payload.get("kind", "")), payload.get("value")
+            entry, added = self.whitelist.add(kind, value)
+        except WhitelistError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"cannot save whitelist: {exc}"}
+        changed = self.engine.reclassify()
+        print(f"[whitelist] {'added' if added else 'already had'} {kind}: {entry}", flush=True)
+        return 200, {"ok": True, "kind": kind, "entry": entry, "added": added, "reclassified": changed}
+
+    def whitelist_remove(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        from core.whitelist import WhitelistError
+        if self.whitelist is None:
+            return 409, {"ok": False, "error": "whitelist disabled in settings"}
+        try:
+            removed = self.whitelist.remove(str(payload.get("kind", "")), payload.get("value"))
+        except WhitelistError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"cannot save whitelist: {exc}"}
+        if not removed:
+            return 404, {"ok": False, "error": "no such whitelist entry"}
+        changed = self.engine.reclassify()
+        print(f"[whitelist] removed {payload.get('kind')}: {payload.get('value')}", flush=True)
+        return 200, {"ok": True, "removed": True, "reclassified": changed}
 
     def toggle_mute(self) -> bool:
         self.alert.set_muted(not self.alert.muted)
         return self.alert.muted
-
-    @property
-    def injectable(self) -> bool:
-        return self.mode in ("sim", "hybrid")
-
-    def inject(self, kind: str) -> bool:
-        if not self.injectable or kind not in INJECT_KINDS or not self.engine.running:
-            return False
-        ok = False
-        srcs: list = ([self.rf_source] if self.rf_source else []) + self.wifi_sources
-        for s in srcs:
-            if s.supports_injection():
-                ok = s.inject(kind) or ok
-        if ok:
-            print(f"[sim] injected {kind}", flush=True)
-        return ok
 
     def status(self) -> dict[str, Any]:
         snap = self.engine.snapshot()
@@ -216,12 +380,28 @@ class App:
             except Exception:  # noqa: BLE001
                 pass
         warnings = [f"{s['source']}: {s['error']}" for s in sensors if s.get("error")]
-        snap.update({"mode": self.mode, "muted": self.alert.muted, "injectable": self.injectable,
+        rec = self.recorder.status() if self.recorder is not None else None
+        if rec and rec.get("error"):
+            warnings.append(rec["error"])
+        health = self.health()
+        warnings += health["warnings"]
+        if self.whitelist is not None:
+            from core.whitelist import Whitelist
+            if self.whitelist.load_error:
+                warnings.append(self.whitelist.load_error)
+            with self.engine._lock:
+                for d in snap["detections"]:
+                    ev = self.engine.active.get(d["key"])
+                    d["whitelistable"] = bool(ev is not None and not self.engine.is_friendly(ev)
+                                              and Whitelist.suggest(ev) is not None)
+        snap["whitelist"] = self.whitelist_entries()
+        snap.update({"muted": self.alert.muted, "recording": rec, "health": health,
                      "errors": list(self.errors) + warnings, "sensors": sensors})
         return snap
 
     def shutdown(self) -> None:
         self.stop()
+        self.stop_recording()
         self.alert.close()
 
 
@@ -238,31 +418,30 @@ def status_line(app: App) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Dual-Sensor (Wi-Fi + RF) Drone Detector - Phase 1")
     ap.add_argument("--config", default=os.path.join(ROOT, "config", "settings.yaml"))
-    ap.add_argument("--mode", choices=["sim", "hybrid", "live"])
-    ap.add_argument("--iface", help="monitor-mode Wi-Fi interface (live / hybrid-live Wi-Fi)")
-    ap.add_argument("--hybrid-wifi", choices=["sim", "live"], help="Wi-Fi source in hybrid mode")
+    ap.add_argument("--overlay", action="append", default=[], metavar="YAML",
+                    help="extra settings merged on top of --config, e.g. config/pi.yaml")
+    ap.add_argument("--iface", help="monitor-mode capable Wi-Fi interface (needs root)")
     ap.add_argument("--port", type=int)
     ap.add_argument("--host")
     ap.add_argument("--no-rf", action="store_true", help="disable the RF (HackRF) sensor")
     ap.add_argument("--no-wifi", action="store_true", help="disable the Wi-Fi sensor")
     ap.add_argument("--no-sound", action="store_true")
     ap.add_argument("--no-dashboard", action="store_true")
-    ap.add_argument("--seed", type=int, help="simulator RNG seed")
     ap.add_argument("--amp", action="store_true", help="turn the HackRF RF amp ON (+~11 dB; see README warning)")
     ap.add_argument("--hackrf-binary", help="path to hackrf_sweep (or tests/fake_hackrf_sweep.py)")
+    ap.add_argument("--record-raw", metavar="DIR",
+                    help="record raw hackrf_sweep output to DIR (rotated, size-capped; replay with scripts/replay_sweep.py)")
     ap.add_argument("--no-auto-monitor", action="store_true",
                     help="live Wi-Fi: require the interface to already be in monitor mode")
-    ap.add_argument("--inject", action="append", default=[], metavar="KIND[@SECONDS]",
-                    help=f"sim/hybrid: schedule an injection, e.g. fhss@12 ({', '.join(INJECT_KINDS)})")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    if args.mode:
-        cfg["mode"] = args.mode
+    for path in args.overlay:
+        cfg = deep_merge(cfg, load_config(path))
+    if cfg.pop("mode", None) not in (None, "live"):
+        print("[app] note: 'mode' is no longer used - the detector always uses the real sensors", flush=True)
     if args.iface:
         cfg["wifi"]["interface"] = args.iface
-    if args.hybrid_wifi:
-        cfg["wifi"]["hybrid_source"] = args.hybrid_wifi
     if args.port:
         cfg["dashboard"]["port"] = args.port
     if args.host:
@@ -275,24 +454,37 @@ def main() -> int:
         cfg["alerts"]["sound"] = False
     if args.no_dashboard:
         cfg["dashboard"]["enabled"] = False
-    if args.seed is not None:
-        cfg["rf"].setdefault("simulator", {})["seed"] = args.seed
     if args.amp:
         cfg["rf"]["hackrf"]["amp"] = 1
     if args.hackrf_binary:
         cfg["rf"]["hackrf"]["binary"] = args.hackrf_binary
+    if args.record_raw:
+        cfg["rf"]["record_raw_dir"] = args.record_raw
+        cfg["rf"]["record_raw_enabled"] = True
     if args.no_auto_monitor:
         cfg["wifi"]["auto_monitor"] = False
 
     app = App(cfg)
+    if cfg["rf"].get("enabled", True):
+        est = estimated_band_revisit_s(cfg)
+        if app.engine.rf_hold_s <= est:
+            print(f"\033[1;33m[warning]\033[0m engine.rf_hold_s {app.engine.rf_hold_s:.1f} s is not longer than the "
+                  f"estimated band revisit time {est:.1f} s (rf.sweeps_per_band "
+                  f"{hackrf_kwargs(cfg)['sweeps_per_band']}): RF detections may flicker", flush=True)
     dash = None
     if cfg.get("dashboard", {}).get("enabled", True):
         from ui.web_dashboard import WebDashboard
         d = cfg["dashboard"]
         try:
-            dash = WebDashboard(app, host=d.get("host", "127.0.0.1"), port=int(d.get("port", 8080)))
+            dash = WebDashboard(app, host=d.get("host", "127.0.0.1"), port=int(d.get("port", 8080)),
+                                auth_token=d.get("auth_token"))
             dash.start()
-            print(f"[app] dashboard: {dash.url}", flush=True)
+            print(f"[app] dashboard: {dash.url}"
+                  f"{' (controls need the access token)' if dash.auth.enabled else ''}", flush=True)
+            if dash.exposed_without_auth:
+                print(f"\033[1;33m[warning]\033[0m dashboard is listening on {dash.host} with NO access token: "
+                      "anyone on this network can STOP the detector or mute the alarm. Set "
+                      "dashboard.auth_token or the DRONE_DETECTOR_TOKEN environment variable.", flush=True)
         except OSError as exc:
             print(f"[app] dashboard disabled: cannot bind port {d.get('port')}: {exc}", flush=True)
 
@@ -300,33 +492,30 @@ def main() -> int:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
-    if cfg.get("autostart", True):
-        app.start()
+    try:
+        if cfg["rf"].get("record_raw_enabled", False):
+            app.start_recording()
+        if cfg.get("autostart", True):
+            app.start()
 
-    pending = []
-    for spec in args.inject:
-        kind, _, at = spec.partition("@")
-        pending.append((time.time() + float(at or 0), kind))
-
-    interval = float(cfg.get("status_interval_s", 5.0))
-    next_status = time.time()
-    while not stop.is_set():
-        now = time.time()
-        if app.engine.running:
-            app.engine.tick(now)
-        for item in [p for p in pending if p[0] <= now]:
-            pending.remove(item)
-            if not app.inject(item[1]):
-                print(f"[sim] could not inject {item[1]!r} (mode={app.mode}, running={app.engine.running})")
-        if interval > 0 and now >= next_status:
-            print(status_line(app), flush=True)
-            next_status = now + interval
-        stop.wait(0.25)
-
-    print("\n[app] shutting down…", flush=True)
-    app.shutdown()
-    if dash:
-        dash.stop()
+        interval = float(cfg.get("status_interval_s", 5.0))
+        next_status = time.time()
+        while not stop.is_set():
+            now = time.time()
+            if app.engine.running:
+                app.check_sensor_health()
+                app.engine.tick(now)
+            if interval > 0 and now >= next_status:
+                print(status_line(app), flush=True)
+                next_status = now + interval
+            stop.wait(0.25)
+    finally:
+        # Always reached (Ctrl+C, SIGTERM from systemd, or a crash): sensors stop and
+        # every GPIO output - relay/buzzer included - is driven OFF before exit.
+        print("\n[app] shutting down…", flush=True)
+        app.shutdown()
+        if dash:
+            dash.stop()
     return 0
 
 

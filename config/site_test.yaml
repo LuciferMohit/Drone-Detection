@@ -1,0 +1,25 @@
+# Clean-site RF field test overlay (Bluetooth-free location).
+#
+# Stack it on top of the Pi overlay (later overlays win):
+#   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site_test.yaml
+# or use it alone on top of settings.yaml:
+#   .venv/bin/python main.py --overlay config/site_test.yaml
+#
+# WARNING: with weak_key_prefixes: [] ANY 2.4/5.8 GHz frequency hopper - including
+# Bluetooth phones, watches, earbuds and wireless mice - raises the RED alarm.
+# Only use this where you have checked there is no Bluetooth/2.4 GHz gadget in
+# range (switch off your own phone's Bluetooth, and run the Pi with
+# `setup.sh --apply-boot-tweaks`).  settings.yaml is unchanged, so normal runs
+# still treat hoppers as amber.
+
+rf:
+  sweeps_per_band: 80           # longer dwell per band: less USB re-open dead time
+
+wifi:
+  enabled: false                # RF-only test
+
+gpio:
+  enabled: true
+
+engine:
+  weak_key_prefixes: []         # FHSS hoppers alone -> RED + buzzer/relay
