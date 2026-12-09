@@ -13,7 +13,8 @@ rf:
 
   # Raw flight recorder: copies hackrf_sweep output to recordings/raw_sweep_*.csv.gz
   # for offline replay (scripts/replay_sweep.py).  Also: --record-raw DIR.
-  # Roughly 100 MB/hour gzipped (depends on sweep rate), so the 1 GB cap keeps ~10 h;
+  # Measured with a real HackRF One (2.4 + 5645-5945 MHz, 60 sweeps/band): ~170 MB/hour
+  # gzipped, so the 1 GB cap keeps the last ~6 h and a 50 MB file is ~18 min;
   # the oldest files are deleted so the total never exceeds record_max_total_mb.
   record_raw_enabled: false
   record_raw_dir: recordings
@@ -45,6 +46,11 @@ rf:
     calibration_seconds: 8.0
     min_calibration_sweeps: 5
     ema_alpha: 0.01
+
+  # Fitted by scripts/train_carrier.py on the Zenodo 5840 MHz recording.
+  carrier:
+    window_sweeps: 32
+    threshold_db: 1.25
 
   fhss:
     threshold_db: 12.0          # spike must exceed p90 + this
@@ -96,7 +102,7 @@ engine:
   # wireless keyboards/mice etc. at hackrf_sweep resolution.  The red alarm
   # needs a strong detection: 5.8 GHz VTX, drone Wi-Fi (OUI/SSID) or Remote ID.
   # Set to [] to make FHSS alone trigger the red alarm again.
-  weak_key_prefixes: ["RF:FHSS:"]
+  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:"]
 
 alerts:
   sound: true

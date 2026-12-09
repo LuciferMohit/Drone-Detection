@@ -1,0 +1,22 @@
+{
+  "32/32": {
+    "2.4": {
+      "max_row_peak_db": -9.29,
+      "p99_row_peak_db": -29.51
+    },
+    "5.8": {
+      "max_row_peak_db": -39.05,
+      "p99_row_peak_db": -43.25
+    }
+  },
+  "24/20": {
+    "2.4": {
+      "max_row_peak_db": -31.31,
+      "p99_row_peak_db": -50.33
+    },
+    "5.8": {
+      "max_row_peak_db": -53.83,
+      "p99_row_peak_db": -56.95
+    }
+  }
+}

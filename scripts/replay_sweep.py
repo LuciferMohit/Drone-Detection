@@ -129,6 +129,9 @@ def replay(path: str, cfg: dict[str, Any], rate: Optional[float] = None) -> dict
     state = engine.state
     t0 = t_last = None
     n = 0
+    coverage = []
+    last_by_band = {}
+    stale_after = float(cfg.get("health", {}).get("rf_stale_after_s", 10.0))
 
     def note_state(t: float) -> None:
         nonlocal state
@@ -149,6 +152,14 @@ def replay(path: str, cfg: dict[str, Any], rate: Optional[float] = None) -> dict
         frames_per_band[name] += 1
         first_ts.setdefault(name, frame.timestamp)
         engine.process_sweep(frame)
+        previous_expiry = min(last_by_band.values()) + stale_after if last_by_band else None
+        last_by_band[name] = frame.timestamp
+        if (engine.rf.calibrated and len(last_by_band) == len(bands)
+                and frame.timestamp - min(last_by_band.values()) < stale_after):
+            if coverage and previous_expiry is not None and frame.timestamp <= previous_expiry:
+                coverage[-1][1] = frame.timestamp
+            else:
+                coverage.append([frame.timestamp, frame.timestamp])
         bc = engine.rf._per_band[name]
         if calibrated_after[name] is None and bc.baseline.calibrated:
             calibrated_after[name] = frame.timestamp - first_ts[name]
@@ -194,7 +205,7 @@ def replay(path: str, cfg: dict[str, Any], rate: Optional[float] = None) -> dict
         }
 
     return {
-        "file": os.path.abspath(path),
+        "file": os.path.abspath(path), "start_epoch": t0, "covered_intervals": coverage,
         "lines": info["lines"], "bad_lines": info["bad_lines"], "out_of_band_lines": info["out_of_band_lines"],
         "truncated": info["truncated"],
         "frames": sum(frames_per_band.values()),

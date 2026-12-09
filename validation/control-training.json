@@ -1,0 +1,45 @@
+{
+  "file": "raw_sweep_20261207_195204.csv.gz",
+  "lines": 143853,
+  "bad_lines": 0,
+  "out_of_band_lines": 0,
+  "truncated": null,
+  "frames": 3625,
+  "start": "2026-12-07 19:52:04.364",
+  "end": "2026-12-07 19:53:35.985",
+  "duration_s": 91.62,
+  "timing": "file timestamps",
+  "weak_key_prefixes": [
+    "RF:FHSS:",
+    "RF:CARRIER:"
+  ],
+  "calibration": {
+    "2.4": {
+      "frames": 1840,
+      "calibrated": true,
+      "calibrated_after_s": 8.15,
+      "floor_median_db": -56.6,
+      "p90_spread_db": 5.16
+    },
+    "5.8": {
+      "frames": 1785,
+      "calibrated": true,
+      "calibrated_after_s": 8.15,
+      "floor_median_db": -54.5,
+      "p90_spread_db": 5.0
+    }
+  },
+  "transitions": [
+    {
+      "t": 1796653333.575782,
+      "offset_s": 9.21,
+      "from": "CALIBRATING",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    }
+  ],
+  "events": [],
+  "detections": [],
+  "final_state": "CLEAR (SCANNING)"
+}

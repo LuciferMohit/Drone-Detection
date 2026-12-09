@@ -1,5 +1,7 @@
 # Dual-Sensor Drone Detector — Phase 1 (Vicinity Detection)
 
+For this RF-only field-trial build, use the [Pi assembly and startup guide](START_HERE.md) and [measured replay results](validation/RESULTS.md).
+
 Detects consumer, hobbyist and FPV drones entering the vicinity using two sensors:
 
 | Sensor | Hardware | Detects |

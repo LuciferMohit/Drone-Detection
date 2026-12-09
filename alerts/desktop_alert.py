@@ -109,7 +109,7 @@ class DesktopAlert(AlertSink):
     def on_detection(self, event: DetectionEvent) -> None:
         if self.console:
             ts = datetime.fromtimestamp(event.first_seen).strftime("%H:%M:%S")
-            rssi = "" if event.rssi_dbm is None else f" {event.rssi_dbm:.0f} dBm"
+            rssi = "" if event.rssi_dbm is None else f" {event.rssi_dbm:.0f} {'dB' if event.source == 'RF' else 'dBm'}"
             print(f"{RED} DRONE IN VICINITY {RESET} {ts} [{event.source}] {event.type} @ {event.freq_label}{rssi}",
                   flush=True)
         self._alarm.set()
@@ -118,9 +118,9 @@ class DesktopAlert(AlertSink):
         # Weak indicator (could be Bluetooth etc.): console only, no buzzer.
         if self.console:
             ts = datetime.fromtimestamp(event.first_seen).strftime("%H:%M:%S")
-            rssi = "" if event.rssi_dbm is None else f" {event.rssi_dbm:.0f} dBm"
+            rssi = "" if event.rssi_dbm is None else f" {event.rssi_dbm:.0f} {'dB' if event.source == 'RF' else 'dBm'}"
             print(f"{AMBER} POSSIBLE DRONE {RESET} {ts} [{event.source}] {event.type} @ {event.freq_label}{rssi}"
-                  " (unconfirmed - could be Bluetooth/other 2.4 GHz device)", flush=True)
+                  " (unconfirmed RF activity)", flush=True)
 
     def on_downgrade(self) -> None:
         self._alarm.clear()
@@ -147,7 +147,7 @@ class DesktopAlert(AlertSink):
         self._alarm.clear()
         self.muted = False  # re-arm buzzer for the next intrusion
         if self.console:
-            print(f"{GREEN} CLEAR {RESET} {datetime.now().strftime('%H:%M:%S')} no drones in vicinity", flush=True)
+            print(f"{GREEN} CLEAR {RESET} {datetime.now().strftime('%H:%M:%S')} no active indicators", flush=True)
 
     def close(self) -> None:
         self._closed.set()

@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from core.carrier import CarrierFeatures
 from core.models import BandConfig, RFDetection, SweepFrame
 
 
@@ -203,12 +204,18 @@ class _VTXTrack:
 class BandClassifier:
     """All RF detection state for a single band."""
 
-    def __init__(self, band: BandConfig, baseline: BaselineParams, fhss: FHSSParams, vtx: VTXParams):
+    def __init__(self, band: BandConfig, baseline: BaselineParams, fhss: FHSSParams, vtx: VTXParams,
+                 carrier: Optional[dict] = None):
         self.band = band
         self.fp = fhss
         self.vp = vtx
         self.baseline = Baseline(band, baseline)
         self.freqs = band.bin_centers_mhz()
+        self.carrier_reference = None
+        self.carrier = None
+        if carrier and band.vtx and band.name == "5.8" and abs(band.bin_width_mhz - 0.5) < 1e-6:
+            self.carrier = CarrierFeatures(int(carrier["window_sweeps"]))
+            self.carrier_threshold = float(carrier["threshold_db"])
         self.frames_seen = 0
         # FHSS state
         self._hops: deque[tuple[float, float, float]] = deque()  # (t, center, peak)
@@ -240,6 +247,22 @@ class BandClassifier:
         if self.band.vtx:
             out.extend(self._vtx(frame, p, vtx_mask))
 
+        if self.carrier is not None:
+            # Keep a long-lived carrier from erasing its own calibration reference.
+            if self.carrier_reference is None:
+                self.carrier_reference = self.baseline.p90.copy()
+            scores = self.carrier.update(p - self.carrier_reference, frame.timestamp)
+            if scores is not None:
+                for start, stop in find_runs(scores >= self.carrier_threshold):
+                    k = start + int(np.argmax(scores[start:stop]))
+                    near = p[k - 1:k + 2]
+                    if np.any(np.isfinite(near)):
+                        out.append(RFDetection(
+                            kind="CARRIER", band=self.band.name, center_mhz=float(self.freqs[k]),
+                            bandwidth_mhz=(stop - start) * self.band.bin_width_mhz,
+                            peak_dbm=float(np.nanmax(near)), timestamp=frame.timestamp,
+                            details={"carrier_score_db": round(float(scores[k]), 2)},
+                        ))
         self.baseline.update_ema(p, fhss_mask | vtx_mask)
         return out
 
@@ -388,6 +411,7 @@ class RFClassifier:
 
     def __init__(self, bands: list[BandConfig], params: Optional[dict[str, Any]] = None):
         params = params or {}
+        self.carrier_model = params.get("carrier")
         self.baseline_params = _params_from(BaselineParams, params.get("baseline"))
         self.fhss_params = _params_from(FHSSParams, params.get("fhss"))
         self.vtx_params = _params_from(VTXParams, params.get("vtx"))
@@ -399,7 +423,7 @@ class RFClassifier:
         self.reset()
 
     def _new_band(self, b: BandConfig) -> BandClassifier:
-        return BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params)
+        return BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params, self.carrier_model)
 
     def reset(self) -> None:
         with self._lock:

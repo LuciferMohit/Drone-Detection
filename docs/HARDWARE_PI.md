@@ -25,7 +25,7 @@ laptop on the same network.
 | **Official 5.1 V 3 A USB-C PSU** | the HackRF draws ~0.5 A; cheap phone chargers sag and the HackRF drops off USB |
 | microSD 32 GB (A1/A2) | Raspberry Pi OS **Lite 64-bit** (Bookworm or newer) |
 | HackRF One (metal case) + **USB 2.0 extension, 0.5–1 m** | the extension keeps the HackRF away from the Pi's own RF noise |
-| Dual-band 2.4/5.8 GHz antenna, SMA male | the stock ANT500 telescopic works; a dual-band "Wi-Fi/FPV" whip works better |
+| Dual-band 2.4/5.8 GHz antenna, SMA male | use an antenna specified for both monitored bands; the ANT500 is rated 75 MHz to 1 GHz |
 | 3 × 5 mm LEDs (green, amber, red) + 3 × **330 Ω** resistors | status lights |
 | 1-channel **5 V optocoupler relay module** (low-level trigger) | GPIO24 drives its `IN`; its contacts switch the buzzer |
 | **Active Buzzer 2510** | the alarm sounder — **behind the relay**, never on a GPIO pin |
@@ -91,14 +91,16 @@ the right. BCM numbers are what `config/settings.yaml → gpio.pins` uses.
 
 330 Ω at 3.3 V gives ~4–5 mA per LED — bright enough and well inside the GPIO limit.
 
-### 3.2 Relay module (control side — same for both buzzer options)
+### 3.2 Relay control
+
+Use this pin mapping only if the module documentation confirms the input is safe for a 3.3 V GPIO with the coil supply at 5 V, including at idle and during boot. A 5 V pull-up on IN requires a compatible level interface. If the board is unidentified, leave its control and power leads disconnected and commission the LEDs first. Follow the board documentation for any separate coil and logic power connections.
 
 | # | Relay module pin | Pi pin | Note |
 |---|---|---|---|
 | 5 | `VCC` (or `DC+`) | **pin 2** (5 V) | powers the relay coil |
 | 6 | `GND` (or `DC−`) | **pin 6** (GND) | |
 | 7 | `IN` (or `S` / `IN1`) | **pin 18** (GPIO24) | `relay_active_high: false` (low-level trigger: IN LOW = relay ON) |
-| — | `JD-VCC` jumper (if present) | leave fitted | only remove it to power the coil from a separate supply |
+| — | `JD-VCC` jumper (if present) | follow board schematic | coil / logic supply arrangements vary |
 
 ### 3.3 Buzzer side (relay contacts → Active Buzzer 2510)
 

@@ -1,0 +1,14 @@
+{
+  "recording": "Zenodo 19870020 chunk2/sweep_20260407_193518",
+  "spectrum": "zenodo_fpv_analog_holdout_11.npz",
+  "baseline": "raw_sweep_20261209_021239.csv.gz",
+  "snr_db": 8.0,
+  "phase_s": 0.137,
+  "target": "RF:CARRIER:5.8:5840",
+  "before_injection": 0,
+  "first_new_indication_s": 3.128,
+  "red_starts": 0,
+  "held_fraction": 0.896,
+  "timed_window_s": 30,
+  "calibrated": true
+}

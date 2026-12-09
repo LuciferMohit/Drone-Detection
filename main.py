@@ -111,7 +111,7 @@ def build_engine(cfg: dict[str, Any], bands: Optional[list[BandConfig]] = None) 
     eng = cfg.get("engine", {})
     return DetectorEngine(
         bands if bands is not None else build_bands(cfg),
-        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx")},
+        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx", "carrier")},
         wifi_params=cfg["wifi"],
         rf_hold_s=float(eng.get("rf_hold_s", 8.0)),
         wifi_hold_s=float(eng.get("wifi_hold_s", 20.0)),

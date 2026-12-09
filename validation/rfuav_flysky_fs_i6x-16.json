@@ -1,0 +1,13 @@
+{
+  "recording": "RFUAV FLYSKY FS I6X.rar :: FLYSKY FS I6X/pack1_0-1s.iq",
+  "spectrum": "rfuav_flysky_fs_i6x.npz",
+  "baseline": "raw_sweep_20261207_195204.csv.gz",
+  "snr_db": 16.0,
+  "phase_s": 0.137,
+  "target": "RF:FHSS:2.4",
+  "before_injection": 0,
+  "first_new_indication_s": 0.85,
+  "red_starts": 0,
+  "timed_window_s": 30,
+  "calibrated": true
+}

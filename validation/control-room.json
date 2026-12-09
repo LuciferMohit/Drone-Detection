@@ -1,0 +1,232 @@
+{
+  "file": "raw_sweep_20261207_193702.csv.gz",
+  "lines": 247321,
+  "bad_lines": 0,
+  "out_of_band_lines": 0,
+  "truncated": null,
+  "frames": 6203,
+  "start": "2026-12-07 19:37:02.442",
+  "end": "2026-12-07 19:39:38.269",
+  "duration_s": 155.83,
+  "timing": "file timestamps",
+  "weak_key_prefixes": [
+    "RF:FHSS:",
+    "RF:CARRIER:"
+  ],
+  "calibration": {
+    "2.4": {
+      "frames": 3120,
+      "calibrated": true,
+      "calibrated_after_s": 9.07,
+      "floor_median_db": -56.8,
+      "p90_spread_db": 5.36
+    },
+    "5.8": {
+      "frames": 3083,
+      "calibrated": true,
+      "calibrated_after_s": 8.03,
+      "floor_median_db": -54.6,
+      "p90_spread_db": 5.03
+    }
+  },
+  "transitions": [
+    {
+      "t": 1796652431.513663,
+      "offset_s": 9.07,
+      "from": "CALIBRATING",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    },
+    {
+      "t": 1796652438.171526,
+      "offset_s": 15.73,
+      "from": "CLEAR",
+      "to": "AMBER",
+      "state": "POSSIBLE DRONE (UNCONFIRMED)",
+      "active": [
+        "RF:FHSS:2.4"
+      ]
+    },
+    {
+      "t": 1796652446.278014,
+      "offset_s": 23.84,
+      "from": "AMBER",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    },
+    {
+      "t": 1796652456.318143,
+      "offset_s": 33.88,
+      "from": "CLEAR",
+      "to": "AMBER",
+      "state": "POSSIBLE DRONE (UNCONFIRMED)",
+      "active": [
+        "RF:FHSS:2.4"
+      ]
+    },
+    {
+      "t": 1796652464.431766,
+      "offset_s": 41.99,
+      "from": "AMBER",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    },
+    {
+      "t": 1796652477.473199,
+      "offset_s": 55.03,
+      "from": "CLEAR",
+      "to": "AMBER",
+      "state": "POSSIBLE DRONE (UNCONFIRMED)",
+      "active": [
+        "RF:FHSS:2.4"
+      ]
+    },
+    {
+      "t": 1796652491.651355,
+      "offset_s": 69.21,
+      "from": "AMBER",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    },
+    {
+      "t": 1796652513.654793,
+      "offset_s": 91.21,
+      "from": "CLEAR",
+      "to": "AMBER",
+      "state": "POSSIBLE DRONE (UNCONFIRMED)",
+      "active": [
+        "RF:FHSS:2.4"
+      ]
+    },
+    {
+      "t": 1796652521.900818,
+      "offset_s": 99.46,
+      "from": "AMBER",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    },
+    {
+      "t": 1796652529.015256,
+      "offset_s": 106.57,
+      "from": "CLEAR",
+      "to": "AMBER",
+      "state": "POSSIBLE DRONE (UNCONFIRMED)",
+      "active": [
+        "RF:FHSS:2.4"
+      ]
+    },
+    {
+      "t": 1796652537.02429,
+      "offset_s": 114.58,
+      "from": "AMBER",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    },
+    {
+      "t": 1796652568.274507,
+      "offset_s": 145.83,
+      "from": "CLEAR",
+      "to": "AMBER",
+      "state": "POSSIBLE DRONE (UNCONFIRMED)",
+      "active": [
+        "RF:FHSS:2.4"
+      ]
+    },
+    {
+      "t": 1796652576.346283,
+      "offset_s": 153.9,
+      "from": "AMBER",
+      "to": "CLEAR",
+      "state": "CLEAR (SCANNING)",
+      "active": []
+    }
+  ],
+  "events": [
+    {
+      "t": 1796652438.171526,
+      "event": "DETECTED",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652438.269814,
+      "event": "LOST",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652456.318143,
+      "event": "DETECTED",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652456.41645,
+      "event": "LOST",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652477.473199,
+      "event": "DETECTED",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652483.64241,
+      "event": "LOST",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652513.654793,
+      "event": "DETECTED",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652513.890836,
+      "event": "LOST",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652529.015256,
+      "event": "DETECTED",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652529.015256,
+      "event": "LOST",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652568.274507,
+      "event": "DETECTED",
+      "key": "RF:FHSS:2.4"
+    },
+    {
+      "t": 1796652568.333564,
+      "event": "LOST",
+      "key": "RF:FHSS:2.4"
+    }
+  ],
+  "detections": [
+    {
+      "key": "RF:FHSS:2.4",
+      "source": "RF",
+      "type": "FHSS control link",
+      "indicator": "weak",
+      "first_seen": 1796652438.171526,
+      "peak_rssi": -4.6,
+      "span_mhz": [
+        2401.8,
+        2480.2
+      ],
+      "freq": "2402-2480 MHz (6 hops)",
+      "hits": 69,
+      "episodes": 6,
+      "peak_freq": "2406-2480 MHz (6 hops)",
+      "last_seen": 1796652568.333564
+    }
+  ],
+  "final_state": "CLEAR (SCANNING)"
+}

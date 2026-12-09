@@ -1,0 +1,65 @@
+[
+  {
+    "threshold_db": 8,
+    "case": "flysky10",
+    "n_2_4_onsets": 1,
+    "amber_pct": 77.2,
+    "first_injection_s": 0.87
+  },
+  {
+    "threshold_db": 8,
+    "case": "quiet",
+    "n_2_4_onsets": 1,
+    "amber_pct": 72.6,
+    "first_injection_s": null
+  },
+  {
+    "threshold_db": 8,
+    "case": "room",
+    "n_2_4_onsets": 9,
+    "amber_pct": 73.3,
+    "first_injection_s": null
+  },
+  {
+    "threshold_db": 10,
+    "case": "flysky10",
+    "n_2_4_onsets": 3,
+    "amber_pct": 28.4,
+    "first_injection_s": 13.35
+  },
+  {
+    "threshold_db": 10,
+    "case": "quiet",
+    "n_2_4_onsets": 1,
+    "amber_pct": 6.1,
+    "first_injection_s": null
+  },
+  {
+    "threshold_db": 10,
+    "case": "room",
+    "n_2_4_onsets": 6,
+    "amber_pct": 39.0,
+    "first_injection_s": null
+  },
+  {
+    "threshold_db": 12,
+    "case": "flysky10",
+    "n_2_4_onsets": 0,
+    "amber_pct": 0.0,
+    "first_injection_s": null
+  },
+  {
+    "threshold_db": 12,
+    "case": "quiet",
+    "n_2_4_onsets": 0,
+    "amber_pct": 0.0,
+    "first_injection_s": null
+  },
+  {
+    "threshold_db": 12,
+    "case": "room",
+    "n_2_4_onsets": 6,
+    "amber_pct": 35.1,
+    "first_injection_s": null
+  }
+]

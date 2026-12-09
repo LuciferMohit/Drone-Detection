@@ -46,7 +46,7 @@ SENSOR_FAULT_LABEL = {"RF": "RF STALE", "WI-FI": "WI-FI OFFLINE"}
 LEVEL_CLEAR, LEVEL_POSSIBLE, LEVEL_ALERT = 0, 1, 2
 
 # Detection keys that can only raise the amber POSSIBLE state on their own.
-DEFAULT_WEAK_KEY_PREFIXES: tuple[str, ...] = ("RF:FHSS:",)
+DEFAULT_WEAK_KEY_PREFIXES: tuple[str, ...] = ("RF:FHSS:", "RF:CARRIER:")
 
 
 class AlertSinkLike(Protocol):
@@ -229,6 +229,10 @@ class DetectorEngine:
             key = f"RF:FHSS:{d.band}"
             typ = "FHSS control link"
             label = f"{lo:.0f}-{hi:.0f} MHz ({d.details.get('distinct_hops')} hops)"
+        elif d.kind == "CARRIER":
+            key = f"RF:CARRIER:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
+            typ = "Persistent carrier (possible analog FPV)"
+            label = f"{d.center_mhz:.1f} MHz"
         else:
             # Bucket by 5 MHz so a single VTX keeps one key.
             key = f"RF:VTX:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"

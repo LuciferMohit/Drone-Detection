@@ -296,7 +296,7 @@ def test_overlays_chain_in_order():
     assert cfg["engine"]["rf_hold_s"] == 8.0                   # untouched base value
     assert cfg["gpio"]["pins"]["red"] == 22
     # settings.yaml itself is unchanged: hoppers are weak there.
-    assert _cfg()["engine"]["weak_key_prefixes"] == ["RF:FHSS:"]
+    assert _cfg()["engine"]["weak_key_prefixes"] == ["RF:FHSS:", "RF:CARRIER:"]
 
 
 class _Rec:

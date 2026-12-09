@@ -1,0 +1,4 @@
+# Optional for a supervised test with a known analog video transmitter.
+# A persistent narrow carrier of another origin can also sound the buzzer.
+engine:
+  weak_key_prefixes: ["RF:FHSS:"]

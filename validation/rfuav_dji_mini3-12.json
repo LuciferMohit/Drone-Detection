@@ -1,0 +1,13 @@
+{
+  "recording": "RFUAV DJI MINI3.rar :: DJI MINI3/VTSBW=10/pack2_0-1s.iq",
+  "spectrum": "rfuav_dji_mini3.npz",
+  "baseline": "raw_sweep_20261207_195204.csv.gz",
+  "snr_db": 12.0,
+  "phase_s": 0.137,
+  "target": "RF:FHSS:2.4",
+  "before_injection": 0,
+  "first_new_indication_s": null,
+  "red_starts": 0,
+  "timed_window_s": 30,
+  "calibrated": true
+}

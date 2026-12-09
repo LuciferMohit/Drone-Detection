@@ -76,7 +76,7 @@ class WiFiHit:
 class RFDetection:
     """Raw output of the RF classifier for one sweep."""
 
-    kind: str                         # "FHSS" or "VTX"
+    kind: str                         # "FHSS", "VTX" or "CARRIER"
     band: str
     center_mhz: float
     bandwidth_mhz: float

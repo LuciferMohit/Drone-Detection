@@ -1,0 +1,13 @@
+{
+  "recording": "RFUAV DJI AVATA2.rar :: DJI AVATA2/VTSBW=10/pack1_0-1s.iq",
+  "spectrum": "rfuav_dji_avata2.npz",
+  "baseline": "raw_sweep_20261207_195204.csv.gz",
+  "snr_db": 12.0,
+  "phase_s": 0.137,
+  "target": "RF:FHSS:5.8",
+  "before_injection": 0,
+  "first_new_indication_s": null,
+  "red_starts": 0,
+  "timed_window_s": 30,
+  "calibrated": true
+}

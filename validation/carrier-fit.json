@@ -1,0 +1,30 @@
+[
+  {
+    "window_sweeps": 8,
+    "threshold_db": 3.25,
+    "recall": 0.5637450199203188,
+    "n_positive": 502,
+    "n_negative": 909
+  },
+  {
+    "window_sweeps": 16,
+    "threshold_db": 2.0,
+    "recall": 0.8744493392070485,
+    "n_positive": 454,
+    "n_negative": 805
+  },
+  {
+    "window_sweeps": 24,
+    "threshold_db": 1.5,
+    "recall": 0.9924812030075187,
+    "n_positive": 399,
+    "n_negative": 701
+  },
+  {
+    "window_sweeps": 32,
+    "threshold_db": 1.25,
+    "recall": 1.0,
+    "n_positive": 343,
+    "n_negative": 603
+  }
+]
