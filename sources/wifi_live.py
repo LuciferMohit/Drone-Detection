@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -39,6 +40,11 @@ ARPHRD_IEEE80211_RADIOTAP = 803
 
 class WiFiLiveError(RuntimeError):
     pass
+
+
+class WiFiQuietRestart(WiFiLiveError):
+    """No frame for a long time: not a fault by itself (a remote site can be
+    silent), but the adapter is re-opened in case its driver has hung."""
 
 
 def _run(cmd: list[str], timeout: float = 15) -> subprocess.CompletedProcess:
@@ -121,6 +127,11 @@ class MonitorMode:
                 except WiFiLiveError as exc:
                     errors.append(str(exc))
             self._restore_needed = bool(errors)
+            if not errors:
+                try:
+                    atexit.unregister(self.restore)   # sources are re-created on every retry
+                except Exception:  # noqa: BLE001
+                    pass
             if not errors and self.changed:
                 print(f"[wifi] {self.iface} restored to managed mode (normal Wi-Fi reconnecting)", flush=True)
             for e in errors:
@@ -129,10 +140,15 @@ class MonitorMode:
 
 
 class ChannelHopper(threading.Thread):
-    """Cycle channels with ``iw dev <iface> set channel``; prune ones the card rejects."""
+    """Cycle channels with ``iw dev <iface> set channel``.
+
+    A channel is pruned only after ``prune_after`` failures in a row (the card
+    does not support it); a single failed ``iw`` call - a busy adapter, a USB
+    hiccup - is retried, so one glitch cannot shrink the scan list for good.
+    """
 
     def __init__(self, iface: str, channels: list[int], dwell_s: float, stop: threading.Event,
-                 setter: Optional[Callable[[str, int], bool]] = None):
+                 setter: Optional[Callable[[str, int], bool]] = None, prune_after: int = 3):
         super().__init__(name="wifi-hopper", daemon=True)
         self.iface = iface
         self.channels = list(channels)
@@ -140,6 +156,9 @@ class ChannelHopper(threading.Thread):
         self.stop_event = stop
         self.pruned: list[int] = []
         self.current: Optional[int] = None
+        self.prune_after = max(1, int(prune_after))
+        self._fails: dict[int, int] = {}
+        self.last_ok = True
         self._set = setter or self._iw_set
 
     @staticmethod
@@ -157,7 +176,13 @@ class ChannelHopper(threading.Thread):
         ch = self.channels[idx]
         if self._set(self.iface, ch):
             self.current = ch
+            self._fails.pop(ch, None)
+            self.last_ok = True
             return (idx + 1) % len(self.channels)
+        self.last_ok = False
+        self._fails[ch] = self._fails.get(ch, 0) + 1
+        if self._fails[ch] < self.prune_after:
+            return idx                      # try the same channel again
         self.channels.remove(ch)
         self.pruned.append(ch)
         print(f"[wifi] channel {ch} not supported by {self.iface} - pruned", flush=True)
@@ -169,10 +194,10 @@ class ChannelHopper(threading.Thread):
             if not self.channels:
                 self.stop_event.wait(1.0)
                 continue
-            before = len(self.channels)
             idx = self.step(idx)
-            if len(self.channels) == before:
-                self.stop_event.wait(self.dwell_s)
+            # After a failure retry quickly (unsupported channels are pruned in
+            # a few tries) but never spin.
+            self.stop_event.wait(self.dwell_s if self.last_ok else 0.05)
 
 
 class WiFiLive(WiFiSource):
@@ -180,7 +205,8 @@ class WiFiLive(WiFiSource):
 
     def __init__(self, interface: str = "wlan0", channels_24: Optional[list[int]] = None,
                  channels_5: Optional[list[int]] = None, dwell_s: float = 0.25, auto_monitor: bool = True,
-                 queue_size: int = 5000):
+                 queue_size: int = 5000, quiet_warn_s: float = 120.0, quiet_restart_s: float = 600.0,
+                 check_s: float = 5.0):
         super().__init__()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", interface):
             raise WiFiLiveError(f"invalid interface name {interface!r}")
@@ -194,6 +220,27 @@ class WiFiLive(WiFiSource):
         self.dropped = 0
         self.captured = 0
         self.last_error: Optional[str] = None
+        # Liveness: a silent air is normal at a remote site, so "no frames" is a
+        # warning (quiet_warn_s) and, after quiet_restart_s, a reason to re-open
+        # the adapter - never by itself a sensor fault.  0 disables either.
+        self.quiet_warn_s = float(quiet_warn_s or 0)
+        self.quiet_restart_s = float(quiet_restart_s or 0)
+        self.check_s = check_s
+        self.ready = False                 # monitor mode on and the sniffer running
+        self._started = self._last_packet = time.monotonic()
+
+    def quiet_s(self) -> float:
+        """Seconds since the last captured frame (or since capture started)."""
+        return time.monotonic() - self._last_packet
+
+    def _check_alive(self) -> None:
+        """Raise if the adapter can no longer be sniffing (called every ``check_s``)."""
+        if interface_type(self.iface) != ARPHRD_IEEE80211_RADIOTAP:
+            raise WiFiLiveError(f"'{self.iface}' left monitor mode")
+        if self.hopper is not None and not self.hopper.channels:
+            raise WiFiLiveError(f"'{self.iface}' rejects every channel (adapter hung?)")
+        if self.quiet_restart_s and self.quiet_s() > self.quiet_restart_s:
+            raise WiFiQuietRestart(f"no Wi-Fi frame for {self.quiet_s():.0f} s - re-opening {self.iface}")
 
     def _preflight(self) -> None:
         if os.geteuid() != 0:
@@ -204,6 +251,7 @@ class WiFiLive(WiFiSource):
 
     def _on_packet(self, pkt: Any) -> None:
         self.captured += 1
+        self._last_packet = time.monotonic()
         try:
             self._q.put_nowait((float(pkt.time), pkt))
         except queue.Full:
@@ -231,7 +279,13 @@ class WiFiLive(WiFiSource):
             sniffer.start()
             print(f"[wifi] sniffing on {self.iface}: {len(self.channels)} channels, "
                   f"{self.dwell_s:.2f}s dwell", flush=True)
+            self._started = self._last_packet = time.monotonic()
+            self.ready = True
+            next_check = time.monotonic() + self.check_s
             while not self.stopped:
+                if time.monotonic() >= next_check:
+                    self._check_alive()
+                    next_check = time.monotonic() + self.check_s
                 try:
                     item = self._q.get(timeout=0.5)
                 except queue.Empty:
@@ -240,6 +294,7 @@ class WiFiLive(WiFiSource):
                     raise WiFiLiveError(self.last_error or "capture stopped")
                 yield item
         finally:
+            self.ready = False
             self._stop.set()
             if self.hopper:
                 self.hopper.join(timeout=3)
@@ -249,7 +304,13 @@ class WiFiLive(WiFiSource):
         super().stop()
 
     def status(self) -> dict:
-        return {"source": self.name, "interface": self.iface,
+        quiet = round(self.quiet_s(), 1) if self.ready else None
+        warning = None
+        if quiet is not None and self.quiet_warn_s and quiet > self.quiet_warn_s:
+            warning = (f"no Wi-Fi frame for {quiet:.0f} s (normal only if no Wi-Fi network is in range; "
+                       "the adapter is re-opened automatically)")
+        return {"source": self.name, "interface": self.iface, "ready": self.ready,
+                "quiet_s": quiet, "warning": warning,
                 "channel": self.hopper.current if self.hopper else None,
                 "channels": len(self.hopper.channels) if self.hopper else len(self.channels),
                 "pruned": self.hopper.pruned if self.hopper else [],

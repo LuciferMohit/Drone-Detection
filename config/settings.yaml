@@ -41,11 +41,17 @@ rf:
     amp: 0                      # -a  (RF amp OFF)
     serial: null                # -d  optional HackRF serial number
     bias_tee: false             # -p 1: power a mast-mounted LNA through the coax (3.3 V!)
+    stall_s: 6.0                # kill + restart hackrf_sweep if it prints nothing for this long (0 = off)
 
   baseline:
     calibration_seconds: 8.0
     min_calibration_sweeps: 5
-    ema_alpha: 0.01
+    # After calibration only a band-wide offset (gain/temperature drift) is tracked,
+    # so a drone that fades in slowly cannot be learned as background.  Press
+    # RECALIBRATE after moving the antenna or when the surroundings change.
+    ema_alpha: 0.01             # band-wide drift tracking, per sweep
+    bin_ema_alpha: 0.0          # per-bin tracking (0 = off; > 0 can absorb a slow-rising signal)
+    max_drift_db: 6.0           # limit on the band-wide offset
 
   # Fitted by scripts/train_carrier.py on the Zenodo 5840 MHz recording.
   carrier:
@@ -64,6 +70,10 @@ rf:
     wifi_mask_hold_s: 0.0       # 0 = mask a Wi-Fi channel only in the sweep where its burst is seen
     stationary_window_sweeps: 20
     stationary_ratio: 0.3       # bin spiking in >30% of recent sweeps = fixed carrier
+    # Wi-Fi rejection: a hop must stand this far above the rest of its own 5 MHz
+    # capture slice.  Pieces of a ragged Wi-Fi burst do not; a lone hop does.  0 = off.
+    min_isolation_db: 12.0
+    isolation_window_mhz: 5.0
 
   vtx:
     threshold_db: 4.0           # on the 5-bin moving average of excess over p90
@@ -85,6 +95,16 @@ wifi:
   channels_24: [1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13]   # 1/6/11 scanned first
   channels_5: [36, 40, 44, 48, 149, 153, 157, 161, 165]
   dwell_s: 0.25
+  # Liveness.  A remote site can be silent, so "no frames" is only a dashboard warning
+  # after quiet_warn_s; after quiet_restart_s the adapter is re-opened in case its
+  # driver hung.  A failed adapter is retried forever (health.sensor_retry_s).  0 = off.
+  quiet_warn_s: 120
+  # While raw recording is on, also save 802.11 management frames (beacons, probes,
+  # Remote ID - no data traffic) to recordings/wifi_frames_*.pcap, so an unrecognised
+  # drone's network name / vendor prefix can be found after a test.
+  record_frames: true
+  record_max_total_mb: 512
+  quiet_restart_s: 600
   extra_ouis: {}                # e.g. {"aa:bb:cc": "MyVendor"}
   extra_ssid_prefixes: []
 
@@ -102,7 +122,9 @@ engine:
   # wireless keyboards/mice etc. at hackrf_sweep resolution.  The red alarm
   # needs a strong detection: 5.8 GHz VTX, drone Wi-Fi (OUI/SSID) or Remote ID.
   # Set to [] to make FHSS alone trigger the red alarm again.
-  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:"]
+  # "WIFI:PROBE:" = a phone asking for a drone network it once joined (the drone
+  # itself may be absent); drone beacons, vendor MACs and Remote ID stay strong.
+  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:", "WIFI:PROBE:"]
 
 alerts:
   sound: true
@@ -148,6 +170,7 @@ whitelist:
 
 health:
   rf_stale_after_s: 10.0        # "RF STALE" if no HackRF sweep for this long
+  sensor_retry_s: 5.0           # a failed HackRF / Wi-Fi adapter is re-opened this often, forever
   min_free_mb: 500              # warn when the log/recording partition has less free
   cpu_hot_c: 80.0               # Pi 4 starts throttling at 80 C
 

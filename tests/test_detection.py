@@ -219,10 +219,35 @@ def test_ssid_patterns(ssid, expected):
 
 def test_oui_match_on_any_address():
     pkt = (RadioTap() / Dot11(type=0, subtype=8, addr1="ff:ff:ff:ff:ff:ff",
-                              addr2="11:22:33:44:55:66", addr3="ec:5b:73:01:02:03")
+                              addr2="11:22:33:44:55:66", addr3="38:1d:14:01:02:03")
            / Dot11Beacon() / Dot11Elt(ID=0, info=b"Generic"))
     hit = WiFiClassifier().classify(pkt, ts=0.0)
-    assert hit and hit.vectors == ["OUI"] and hit.vendor == "Autel"
+    assert hit and hit.vectors == ["OUI"] and hit.vendor == "Skydio"
+
+
+@pytest.mark.parametrize("mac", ["3c:22:fb:01:02:03", "ec:5b:73:01:02:03"])
+def test_non_drone_vendor_prefixes_do_not_match(mac):
+    """3c:22:fb is Apple and ec:5b:73 is not Autel: neither may raise an alarm."""
+    pkt = (RadioTap() / Dot11(type=0, subtype=8, addr1="ff:ff:ff:ff:ff:ff", addr2=mac, addr3=mac)
+           / Dot11Beacon() / Dot11Elt(ID=0, info=b"Generic"))
+    assert WiFiClassifier().classify(pkt, ts=0.0) is None
+
+
+def test_probe_request_for_drone_name_is_only_amber():
+    """A phone asking for TELLO-xxxx is not the drone; the drone's own beacon is."""
+    from core.detector_engine import STATE_ALERT, STATE_POSSIBLE, DetectorEngine
+    from tests.simulators.wifi_simulator import build_beacon, build_probe_req
+    eng = DetectorEngine([BandConfig("2.4", 2400, 2485)], rf_enabled=False)
+    eng.start()
+    ev = eng.process_wifi(build_probe_req("da:a1:19:00:11:22", 6, ssid="TELLO-ABC123"), 100.0)
+    assert ev.key == "WIFI:PROBE:da:a1:19:00:11:22" and ev.details["indicator"] == "weak"
+    assert eng.state == STATE_POSSIBLE
+    # A real DJI radio probing is still strong evidence (vendor MAC), and so is a beacon.
+    ev = eng.process_wifi(build_probe_req("60:60:1f:00:11:22", 6, ssid="TELLO-ABC123"), 101.0)
+    assert ev.key == "WIFI:60:60:1f:00:11:22" and eng.state == STATE_ALERT
+    eng.stop(); eng.start()
+    eng.process_wifi(build_beacon("TELLO-ABC123", "a4:c3:f0:00:00:01", 6), 200.0)
+    assert eng.state == STATE_ALERT          # e.g. a phone hotspot named TELLO-... (buzzer test)
 
 
 def test_malformed_ie_chain_is_safe():

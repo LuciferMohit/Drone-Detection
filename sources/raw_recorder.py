@@ -72,6 +72,7 @@ class RawSweepRecorder:
         self._since_check = 0
         self._last_flush = 0.0
         self.lines = 0
+        self.first_line_epoch: Optional[float] = None   # wall clock of the current file's first line
         self.files_written = 0
         self.files_deleted = 0
         self.last_error: Optional[str] = None
@@ -104,6 +105,8 @@ class RawSweepRecorder:
                 return
             try:
                 self._out.write(data)
+                if self.first_line_epoch is None:
+                    self.first_line_epoch = time.time()
                 self.lines += 1
                 self._since_check += len(data)
                 now = time.monotonic()
@@ -129,6 +132,7 @@ class RawSweepRecorder:
                 "directory": str(self.directory),
                 "file": self.current.name if self.current else None,
                 "lines": self.lines,
+                "first_line_epoch": self.first_line_epoch,
                 "files": len(files),
                 "total_mb": round(sum(p.stat().st_size for p in files) / MB, 2),
                 "max_total_mb": round(self.max_total_bytes / MB, 2),
@@ -161,6 +165,7 @@ class RawSweepRecorder:
         self._out = gzip.GzipFile(filename=path.name[:-3], mode="wb", fileobj=raw, compresslevel=6) \
             if self.gzip_output else raw
         self.current = path
+        self.first_line_epoch = None
         self.files_written += 1
         self._since_check = 0
         self._last_flush = time.monotonic()

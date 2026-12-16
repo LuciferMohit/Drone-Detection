@@ -148,6 +148,16 @@ class App:
                 resolve_path(str(log.get("directory", "logs"))),
                 max_days=log.get("max_days", 30), max_total_mb=log.get("max_total_mb", 256)))
         self.recorder = build_recorder(cfg)
+        # Wi-Fi counterpart of the sweep recorder (management frames -> pcap); it
+        # starts and stops together with the raw sweep recording.
+        self.wifi_recorder = None
+        if self.wifi_enabled and cfg["wifi"].get("record_frames", True):
+            from sources.wifi_recorder import WiFiFrameRecorder
+            rec_dir = resolve_path(str(cfg["rf"].get("record_raw_dir", "recordings")))
+            self.wifi_recorder = WiFiFrameRecorder(
+                rec_dir, max_total_mb=float(cfg["wifi"].get("record_max_total_mb", 512)))
+        self._marks_lock = threading.Lock()
+        self.log_dir = resolve_path(str(log.get("directory", "logs")))
         from core.whitelist import Whitelist, WhitelistFilter
         wl = cfg.get("whitelist", {}) or {}
         self.whitelist_half_width = float(wl.get("rf_mask_half_width_mhz", 15.0))
@@ -168,7 +178,13 @@ class App:
         self.rf_source: Optional[RFSource] = None
         self.wifi_sources: list[WiFiSource] = []
         self._threads: list[threading.Thread] = []
-        self.errors: list[str] = []
+        self._faults: dict[str, str] = {}        # current sensor faults, by sensor
+        self._halt = threading.Event()           # set while stopping: workers must not retry
+        self._halt.set()
+        self._src_lock = threading.Lock()        # guards replacing a source during a retry
+        self._started_at = 0.0
+        self._created = time.monotonic()
+        self.retry_s = float((cfg.get("health", {}) or {}).get("sensor_retry_s", 5.0))
 
     # ------------------------------------------------------------------ #
     # Source construction (hardware modules are imported lazily)
@@ -188,41 +204,104 @@ class App:
         from sources.wifi_live import WiFiLive
         return [WiFiLive(interface=w.get("interface", "wlan0"), channels_24=w.get("channels_24"),
                          channels_5=w.get("channels_5"), dwell_s=float(w.get("dwell_s", 0.25)),
-                         auto_monitor=bool(w.get("auto_monitor", True)))]
+                         auto_monitor=bool(w.get("auto_monitor", True)),
+                         quiet_warn_s=float(w.get("quiet_warn_s", 120.0)),
+                         quiet_restart_s=float(w.get("quiet_restart_s", 600.0)))]
 
     # ------------------------------------------------------------------ #
     # Worker threads
     # ------------------------------------------------------------------ #
+    # A sensor that fails is never given up on: the worker waits ``retry_s`` and
+    # builds a fresh source (re-opening the HackRF / putting the adapter back in
+    # monitor mode), for as long as the detector runs.  Nobody may be on site to
+    # press START again.
     def _rf_loop(self, src: RFSource) -> None:
-        try:
-            for frame in src.frames():
-                if src.stopped:
-                    break
-                self.health_monitor.note_frame(frame.band.name)
-                self.engine.process_sweep(frame)
-        except Exception as exc:  # noqa: BLE001
-            self._error(f"RF sensor offline: {exc}")
-            # Don't sit in CALIBRATING forever - carry on with Wi-Fi only.
-            self.engine.rf_enabled = False
+        while True:
+            try:
+                for frame in src.frames():
+                    if src.stopped:
+                        break
+                    self.health_monitor.note_frame(frame.band.name)
+                    self.engine.process_sweep(frame)
+                    if "rf" in self._faults:
+                        self._clear_fault("rf", "RF sensor")
+                return
+            except Exception as exc:  # noqa: BLE001
+                if self._halt.is_set():
+                    return
+                self._set_fault("rf", f"RF sensor offline: {exc} - retrying every {self.retry_s:.0f} s")
+            src.stop()
+            if self._halt.wait(self.retry_s):
+                return
+            with self._src_lock:
+                if self._halt.is_set():
+                    return
+                new = self._make_rf()
+                if new is None:
+                    return
+                self.rf_source = src = new
 
     def _wifi_loop(self, src: WiFiSource) -> None:
-        try:
-            for ts, pkt in src.packets():
-                if src.stopped:
-                    break
-                self.engine.process_wifi(pkt, ts)
-        except Exception as exc:  # noqa: BLE001
-            self._error(f"Wi-Fi sensor offline ({src.name}): {exc}")
-            if not any(t.is_alive() for t in self._threads
-                       if t.name != "rf" and t is not threading.current_thread()):
-                self.engine.wifi_enabled = False
+        from sources.wifi_live import WiFiQuietRestart
+        while True:
+            delay = self.retry_s
+            try:
+                for ts, pkt in src.packets():
+                    if src.stopped:
+                        break
+                    ev = self.engine.process_wifi(pkt, ts)
+                    rec = self.wifi_recorder
+                    if rec is not None and rec.recording:
+                        rec.write(pkt, matched=ev is not None)
+                return
+            except WiFiQuietRestart as exc:      # silent air: re-open the adapter, not a fault
+                if self._halt.is_set():
+                    return
+                print(f"[wifi] {exc}", flush=True)
+                delay = 1.0
+            except Exception as exc:  # noqa: BLE001
+                if self._halt.is_set():
+                    return
+                self._set_fault("wifi", f"Wi-Fi sensor offline ({src.name}): {exc} - "
+                                        f"retrying every {self.retry_s:.0f} s")
+            src.stop()
+            if self._halt.wait(delay):
+                return
+            with self._src_lock:
+                if self._halt.is_set():
+                    return
+                fresh = self._make_wifi()
+                if not fresh:
+                    return
+                self.wifi_sources = [fresh[0] if w is src else w for w in self.wifi_sources]
+                src = fresh[0]
 
-    def _error(self, msg: str) -> None:
-        self.errors.append(f"{datetime.now():%H:%M:%S} {msg}")
-        self.errors = self.errors[-10:]
-        print(f"\033[1;31m[error]\033[0m {msg}", flush=True)
+    def _set_fault(self, key: str, msg: str) -> None:
+        """Record a sensor fault (shown on the dashboard until it recovers); print it once."""
+        if self._faults.get(key) == msg:
+            return
+        self._faults[key] = msg
+        print(f"\033[1;31m[error]\033[0m {datetime.now():%H:%M:%S} {msg}", flush=True)
         if os.environ.get("DRONE_DEBUG"):
             traceback.print_exc()
+
+    def _clear_fault(self, key: str, what: str) -> None:
+        if self._faults.pop(key, None) is not None:
+            print(f"[app] {datetime.now():%H:%M:%S} {what} recovered", flush=True)
+
+    @property
+    def errors(self) -> list[str]:
+        return list(self._faults.values())
+
+    def dead_sensor_threads(self) -> list[str]:
+        """Worker threads that died while the detector should be running.
+
+        The retry loops above catch every ordinary failure, so this only happens
+        after something unforeseen; ``main()`` then exits non-zero and systemd
+        restarts the whole detector."""
+        if not self.engine.running or self._halt.is_set():
+            return []
+        return [t.name for t in self._threads if not t.is_alive()]
 
     # ------------------------------------------------------------------ #
     # Controller API (used by dashboard + CLI)
@@ -231,7 +310,9 @@ class App:
         with self._lock:
             if self.engine.running:
                 return
-            self.errors.clear()
+            self._faults.clear()
+            self._halt.clear()
+            self._started_at = time.monotonic()
             self.engine.rf_enabled = self.rf_enabled
             self.engine.wifi_enabled = self.wifi_enabled
             self.engine.start()
@@ -256,10 +337,12 @@ class App:
         with self._lock:
             if not self.engine.running:
                 return
-            if self.rf_source:
-                self.rf_source.stop()
-            for ws in self.wifi_sources:
-                ws.stop()
+            with self._src_lock:
+                self._halt.set()
+                if self.rf_source:
+                    self.rf_source.stop()
+                for ws in self.wifi_sources:
+                    ws.stop()
             for t in self._threads:
                 t.join(timeout=5)
             self.health_monitor.rf_stopped()
@@ -268,6 +351,10 @@ class App:
 
     # ---- raw sweep recording (toggled from CLI/config now, dashboard in Module 4) ----
     def start_recording(self) -> Optional[str]:
+        if self.wifi_recorder is not None:
+            wpath = self.wifi_recorder.start()
+            if wpath is not None:
+                print(f"[record] Wi-Fi management frames -> {wpath}", flush=True)
         if self.recorder is None:
             return None
         path = self.recorder.start()
@@ -275,9 +362,54 @@ class App:
         return str(path)
 
     def stop_recording(self) -> None:
+        if self.wifi_recorder is not None and self.wifi_recorder.recording:
+            self.wifi_recorder.stop()
         if self.recorder is not None and self.recorder.recording:
             self.recorder.stop()
             print("[record] raw recording stopped", flush=True)
+
+    def mark(self, label: Any) -> dict[str, Any]:
+        """Operator time mark ("drone on", "50 m pass", "drone off") for scoring a field test.
+
+        Written to ``logs/marks_YYYY-MM-DD.csv`` with the Pi's clock and - while a
+        raw recording runs - the seconds since that recording file's first sweep,
+        which is the time base ``scripts/score_field.py`` uses.  Also shown in the
+        dashboard event log and the journal.
+        """
+        import csv
+        text = " ".join(str(label or "").split())[:80] or "mark"
+        now = time.time()
+        rec_file, offset = "", ""
+        if self.recorder is not None and self.recorder.recording:
+            st = self.recorder.status()
+            rec_file = st.get("file") or ""
+            if st.get("first_line_epoch"):
+                offset = round(now - float(st["first_line_epoch"]), 2)
+        row = [datetime.fromtimestamp(now).isoformat(timespec="milliseconds"), f"{now:.3f}", text,
+               self.engine.state, rec_file, offset]
+        saved = True
+        with self._marks_lock:
+            try:
+                os.makedirs(self.log_dir, exist_ok=True)
+                path = os.path.join(self.log_dir, f"marks_{datetime.fromtimestamp(now):%Y-%m-%d}.csv")
+                new = not os.path.exists(path) or os.path.getsize(path) == 0
+                if not new and os.path.getsize(path) > 2 * 1024 * 1024:
+                    raise OSError("marks file is full (2 MB)")
+                with open(path, "a", newline="", encoding="utf-8") as fh:
+                    w = csv.writer(fh)
+                    if new:
+                        w.writerow(["local_time", "epoch", "label", "state", "recording_file", "recording_offset_s"])
+                    w.writerow(row)
+            except OSError as exc:
+                saved = False
+                print(f"[mark] cannot save mark: {exc}", flush=True)
+        where = f"rec +{offset} s" if offset != "" else "no recording"
+        with self.engine._lock:
+            self.engine.history.appendleft({"t": now, "event": "MARK", "source": "operator",
+                                            "type": text, "freq": where, "details": {}})
+        print(f"[mark] {text} ({where}; state {self.engine.state})", flush=True)
+        return {"ok": saved, "label": text, "epoch": now, "recording_file": rec_file,
+                "recording_offset_s": offset if offset != "" else None}
 
     def toggle_recording(self) -> Optional[bool]:
         """Dashboard RECORD button.  Returns the new state, or None if RF is disabled."""
@@ -304,7 +436,14 @@ class App:
             rf_ok = self.rf_source is not None and "rf" in alive and not self.health_monitor.rf_stale()
         wifi_ok = None
         if self.wifi_enabled:
-            wifi_ok = any(ws.name in alive for ws in self.wifi_sources)
+            # Alive = the worker runs AND the adapter is actually sniffing (``ready``);
+            # while a failed adapter is being retried the sensor is offline.  A short
+            # grace period covers the switch to monitor mode at start-up.
+            starting = time.monotonic() - self._started_at < 15.0
+            wifi_ok = any(ws.name in alive and (starting or getattr(ws, "ready", True))
+                          for ws in self.wifi_sources)
+            if wifi_ok and not starting and "wifi" in self._faults:
+                self._clear_fault("wifi", "Wi-Fi sensor")
         return self.engine.set_sensor_health(rf_ok=rf_ok, wifi_ok=wifi_ok)
 
     def recalibrate(self) -> bool:
@@ -317,6 +456,22 @@ class App:
 
     def health(self) -> dict[str, Any]:
         return self.health_monitor.snapshot()
+
+    def spectrum(self) -> dict[str, Any]:
+        """Latest RF picture per band for the dashboard's spectrum view."""
+        if not self.rf_enabled or not self.engine.running:
+            return {"bands": []}
+        return {"bands": self.engine.rf.spectrum()}
+
+    def alarm_policy(self) -> dict[str, Any]:
+        """Which kinds of evidence sound the buzzer in the running profile."""
+        weak = self.engine.weak_key_prefixes
+        def lvl(key: str) -> str:
+            return "amber" if key.startswith(weak) else "red"
+        return {"profile": "site" if lvl("RF:FHSS:x") == "red" else "home",
+                "hopper": lvl("RF:FHSS:x"), "analog_carrier": lvl("RF:CARRIER:x"),
+                "wideband_video": lvl("RF:VTX:x"), "drone_wifi": lvl("WIFI:aa"),
+                "wifi_probe": lvl("WIFI:PROBE:aa")}
 
     # ---- friendly-drone whitelist (dashboard /api/whitelist) ----
     def whitelist_entries(self) -> dict[str, Any]:
@@ -380,9 +535,17 @@ class App:
             except Exception:  # noqa: BLE001
                 pass
         warnings = [f"{s['source']}: {s['error']}" for s in sensors if s.get("error")]
+        warnings += [f"{s['source']}: {s['warning']}" for s in sensors if s.get("warning")]
         rec = self.recorder.status() if self.recorder is not None else None
         if rec and rec.get("error"):
             warnings.append(rec["error"])
+        if self.wifi_recorder is not None:
+            wrec = self.wifi_recorder.status()
+            if rec is not None:
+                rec["wifi_frames"] = wrec["frames"]
+                rec["wifi_file"] = wrec["file"]
+            if wrec.get("error"):
+                warnings.append(wrec["error"])
         health = self.health()
         warnings += health["warnings"]
         if self.whitelist is not None:
@@ -395,6 +558,10 @@ class App:
                     d["whitelistable"] = bool(ev is not None and not self.engine.is_friendly(ev)
                                               and Whitelist.suggest(ev) is not None)
         snap["whitelist"] = self.whitelist_entries()
+        snap["clock"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")     # the Pi's own clock
+        snap["uptime_s"] = round(time.monotonic() - self._created, 0)
+        snap["policy"] = self.alarm_policy()
+        snap["sensors_enabled"] = {"rf": self.rf_enabled, "wifi": self.wifi_enabled}
         snap.update({"muted": self.alert.muted, "recording": rec, "health": health,
                      "errors": list(self.errors) + warnings, "sensors": sensors})
         return snap
@@ -492,6 +659,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
+    exit_code = 0
     try:
         if cfg["rf"].get("record_raw_enabled", False):
             app.start_recording()
@@ -505,6 +673,12 @@ def main() -> int:
             if app.engine.running:
                 app.check_sensor_health()
                 app.engine.tick(now)
+                dead = app.dead_sensor_threads()
+                if dead:
+                    print(f"\033[1;31m[error]\033[0m sensor worker(s) died: {', '.join(dead)} - "
+                          "exiting so the service manager restarts the detector", flush=True)
+                    exit_code = 1
+                    break
             if interval > 0 and now >= next_status:
                 print(status_line(app), flush=True)
                 next_status = now + interval
@@ -516,7 +690,7 @@ def main() -> int:
         app.shutdown()
         if dash:
             dash.stop()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

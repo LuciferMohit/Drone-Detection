@@ -153,10 +153,46 @@ def test_hopper_prunes_unsupported_channels():
     hop = ChannelHopper("wlan0", [1, 6, 12, 13, 36], 0.0, threading.Event(),
                         setter=lambda i, ch: (tuned.append(ch), ch not in (12, 13))[1])
     idx = 0
-    for _ in range(8):
+    for _ in range(12):
         idx = hop.step(idx)
     assert hop.channels == [1, 6, 36] and sorted(hop.pruned) == [12, 13]
-    assert tuned[:5] == [1, 6, 12, 13, 36]
+    assert tuned[:9] == [1, 6, 12, 12, 12, 13, 13, 13, 36]   # 3 tries before pruning
+
+
+def test_hopper_keeps_channel_after_one_transient_failure():
+    fail_once = {6}
+    def setter(_iface, ch):
+        if ch in fail_once:
+            fail_once.discard(ch)
+            return False
+        return True
+    hop = ChannelHopper("wlan0", [1, 6, 11], 0.0, threading.Event(), setter=setter)
+    idx = 0
+    for _ in range(6):
+        idx = hop.step(idx)
+    assert hop.channels == [1, 6, 11] and hop.pruned == []
+
+
+def test_wifi_live_liveness_checks(monkeypatch):
+    from sources.wifi_live import WiFiLiveError, WiFiQuietRestart
+    src = WiFiLive("wlanX", quiet_warn_s=10, quiet_restart_s=60)
+    src.ready = True
+    monkeypatch.setattr("sources.wifi_live.interface_type", lambda i: 803)
+    src._check_alive()                                   # healthy
+    src._last_packet -= 20
+    assert "no Wi-Fi frame" in src.status()["warning"]   # quiet: a warning, not a fault
+    src._check_alive()
+    src._last_packet -= 100
+    with pytest.raises(WiFiQuietRestart):
+        src._check_alive()
+    src._last_packet = __import__("time").monotonic()
+    src.hopper = ChannelHopper("wlanX", [], 0.0, threading.Event(), setter=lambda i, c: True)
+    with pytest.raises(WiFiLiveError, match="rejects every channel"):
+        src._check_alive()
+    src.hopper = None
+    monkeypatch.setattr("sources.wifi_live.interface_type", lambda i: 1)
+    with pytest.raises(WiFiLiveError, match="left monitor mode"):
+        src._check_alive()
 
 
 def test_monitor_mode_switch_and_restore(monkeypatch):
@@ -220,7 +256,7 @@ def test_receiver_context_does_not_borrow_rssi():
     assert hit.rssi_dbm is None
 
 
-@pytest.mark.parametrize("oui,vendor", [("04:a8:5a", "DJI / Ryze"), ("3c:22:fb", "Skydio"),
+@pytest.mark.parametrize("oui,vendor", [("04:a8:5a", "DJI / Ryze"), ("38:1d:14", "Skydio"),
                                          ("90:3a:e6", "Parrot"), ("00:26:7e", "Parrot")])
 def test_prototype1_extra_ouis(oui, vendor):
     hit = WiFiClassifier().classify(build_beacon("x", f"{oui}:01:02:03", 6), ts=0.0)
@@ -282,3 +318,32 @@ def test_engine_never_reports_clear_without_sensors():
     assert eng.state == "SENSORS OFFLINE"
     eng.wifi_enabled = True
     assert eng.state == "CLEAR (SCANNING)"
+
+
+def test_hung_hackrf_sweep_is_killed_and_restarted(tmp_path):
+    """Seen on the Pi: hackrf_sweep alive for 20 minutes without printing a line."""
+    import stat
+    import sys as _sys
+    marker = tmp_path / "ran_once"
+    fake = tmp_path / "hang_then_work.py"
+    fake.write_text(f"""#!{_sys.executable}
+import os, subprocess, sys, time
+marker = {str(marker)!r}
+if not os.path.exists(marker):
+    open(marker, "w").close()
+    print("2026-12-15, 12:00:00.000000, 2400000000, 2405000000, 500000.00, 20, " + ", ".join(["-70.0"] * 10), flush=True)
+    time.sleep(600)                      # hang: alive, silent
+os.execv(sys.executable, [sys.executable, {os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_hackrf_sweep.py")!r}] + sys.argv[1:])
+""")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    band = BandConfig("2.4", 2400, 2485)
+    src = HackRFLive([band], binary=str(fake), sweeps_per_band=3, stall_s=1.0, retry_s=0.1)
+    t0 = time.time()
+    got = []
+    for frame in src.frames():
+        got.append(frame)
+        if len(got) >= 4:
+            break
+    src.stop()
+    assert src.stalls == 1                       # the hung process was killed once...
+    assert len(got) >= 4 and time.time() - t0 < 20   # ...and sweeping resumed by itself

@@ -1,0 +1,34 @@
+# Field-site profile: a quiet location where the only transmitters are drones.
+# Both sensors stay on, everything the detector can see sounds the buzzer, and
+# every session is recorded for scoring afterwards.
+#
+# Stack it on the Pi overlay (later overlays win):
+#   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site.yaml
+# or switch the service:   sudo bash deploy/pi/use_profile.sh site     (back: ... home)
+#
+# RED + buzzer for:  frequency hoppers (ELRS / Crossfire / DJI control links),
+#                    a persistent narrow 5.8 GHz carrier (analog FPV video),
+#                    wideband 5.8 GHz video, drone Wi-Fi names / vendor MACs, Remote ID.
+# AMBER only:        a phone asking for a drone network name (the drone may be absent).
+#
+# WARNING: Bluetooth looks exactly like a drone control link.  Every phone, watch,
+# earbud or wireless mouse near the unit will sound the buzzer in this profile -
+# switch Bluetooth OFF on everything on site, including the hotspot phone.  A drone
+# controller also transmits while its drone is still on the ground.
+# settings.yaml is unchanged, so the normal (home) profile keeps hoppers amber.
+
+rf:
+  record_raw_enabled: true      # record from boot: nobody has to press a button
+  record_max_total_mb: 8192     # ~170 MB/hour -> about 48 h before the oldest files go
+  # The noise floor no longer sags after calibration (it used to drift ~1 dB low,
+  # which made the old 12 / 4 dB thresholds behave like ~11 / ~3 dB).  These keep
+  # the sensitivity the detector was validated with; on real room recordings they
+  # give the same number of hopper indications as before.  The home profile keeps
+  # 12 / 4 dB, i.e. slightly fewer false ambers than before.
+  fhss:
+    threshold_db: 11.0
+  vtx:
+    threshold_db: 3.0
+
+engine:
+  weak_key_prefixes: ["WIFI:PROBE:"]

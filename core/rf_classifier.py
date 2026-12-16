@@ -4,9 +4,14 @@ Pipeline per band:
 
 1. **Baseline calibration** - for the first ``calibration_seconds`` of a band's
    sweeps, collect raw power and compute a per-bin median and 90th percentile
-   (p90).  After that, the median tracks slow drift through an exponential
-   moving average (``alpha``) applied only to non-spiking bins; p90 follows as
-   ``median + spread`` where ``spread`` was measured during calibration.
+   (p90).  After that the *shape* of the floor is frozen: only a band-wide
+   offset (receiver gain / temperature drift, the median change over all quiet
+   bins) is tracked with an exponential moving average (``ema_alpha``).  A
+   signal that fades in slowly - a drone flying towards the antenna - occupies
+   only part of the band, so it cannot be learned as background.  Optional
+   per-bin tracking (``bin_ema_alpha``, default 0 = off) exists for fixed sites
+   whose surroundings change; p90 follows as ``median + spread`` where
+   ``spread`` was measured during calibration.
 
 2. **FHSS control-link detector** - narrowband spikes (1-4 contiguous bins)
    above ``p90 + threshold_db`` are collected in a rolling time window.  If they
@@ -45,7 +50,9 @@ from core.models import BandConfig, RFDetection, SweepFrame
 class BaselineParams:
     calibration_seconds: float = 8.0
     min_calibration_sweeps: int = 5
-    ema_alpha: float = 0.01
+    ema_alpha: float = 0.01             # band-wide drift tracking, per sweep
+    bin_ema_alpha: float = 0.0          # per-bin tracking; > 0 lets a slow-rising signal be absorbed
+    max_drift_db: float = 6.0           # the band-wide offset may never move further than this
 
 
 @dataclass
@@ -61,6 +68,12 @@ class FHSSParams:
     wifi_mask_hold_s: float = 0.0       # 0 = mask only within the same sweep
     stationary_window_sweeps: int = 20
     stationary_ratio: float = 0.3
+    # hackrf_sweep captures each 5 MHz slice in a ~2 us snapshot, in which a Wi-Fi
+    # (OFDM) burst is ragged: single bins stick out and the burst breaks into
+    # narrow pieces that never form one "wideband" run.  A real hop stands alone:
+    # it must exceed the mean power of the rest of its own slice by this much.
+    min_isolation_db: float = 12.0      # 0 = off
+    isolation_window_mhz: float = 5.0   # = one hackrf_sweep capture slice
 
 
 @dataclass
@@ -142,6 +155,7 @@ class Baseline:
         self.p90: Optional[np.ndarray] = None
         self.spread: Optional[np.ndarray] = None
         self.calibrated_at: Optional[float] = None
+        self.drift_db = 0.0               # band-wide offset applied since calibration
 
     @property
     def calibrated(self) -> bool:
@@ -181,11 +195,25 @@ class Baseline:
         return False
 
     def update_ema(self, powers: np.ndarray, spiking: np.ndarray) -> None:
-        """Slow EMA on bins that are valid and not spiking."""
+        """Track slow receiver drift without learning signals as background.
+
+        The band-wide offset (median difference over all quiet bins) follows
+        gain / temperature drift; a transmitter only raises its own bins, so it
+        does not move that median.  The total offset is clamped to
+        ``max_drift_db``.  Per-bin tracking only runs when ``bin_ema_alpha`` > 0.
+        """
         assert self.median is not None and self.spread is not None
         ok = ~spiking & ~np.isnan(powers)
-        a = self.params.ema_alpha
-        self.median[ok] = (1.0 - a) * self.median[ok] + a * powers[ok]
+        n_ok = int(np.count_nonzero(ok))
+        if n_ok >= max(8, powers.size // 4):
+            step = self.params.ema_alpha * float(np.median(powers[ok] - self.median[ok]))
+            lim = self.params.max_drift_db
+            step = min(max(step, -lim - self.drift_db), lim - self.drift_db)
+            self.median += step
+            self.drift_db += step
+        b = self.params.bin_ema_alpha
+        if b > 0:
+            self.median[ok] = (1.0 - b) * self.median[ok] + b * powers[ok]
         self.p90 = self.median + self.spread
 
 
@@ -217,10 +245,14 @@ class BandClassifier:
             self.carrier = CarrierFeatures(int(carrier["window_sweeps"]))
             self.carrier_threshold = float(carrier["threshold_db"])
         self.frames_seen = 0
+        # Last sweeps, for the dashboard spectrum view only (never used for detection).
+        self._recent: deque[np.ndarray] = deque(maxlen=20)
+        self.last_ts: Optional[float] = None
         # FHSS state
         self._hops: deque[tuple[float, float, float]] = deque()  # (t, center, peak)
         self._narrow_hist: deque[np.ndarray] = deque(maxlen=fhss.stationary_window_sweeps)
         self._wifi_masks: list[tuple[float, float, float]] = []  # (lo, hi, expires)
+        self._slice: Optional[np.ndarray] = None     # capture-slice index per bin (lazy)
         # VTX state
         self._tracks: list[_VTXTrack] = []
 
@@ -228,6 +260,8 @@ class BandClassifier:
     def process(self, frame: SweepFrame) -> list[RFDetection]:
         self.frames_seen += 1
         p = frame.powers_dbm.astype(float)
+        self._recent.append(p)
+        self.last_ts = frame.timestamp
         if not self.baseline.calibrated:
             self.baseline.feed_calibration(frame)
             return []
@@ -249,9 +283,12 @@ class BandClassifier:
 
         if self.carrier is not None:
             # Keep a long-lived carrier from erasing its own calibration reference.
+            # The reference keeps its calibrated shape; only the band-wide receiver
+            # drift tracked by the baseline is followed (a carrier cannot move that).
             if self.carrier_reference is None:
-                self.carrier_reference = self.baseline.p90.copy()
-            scores = self.carrier.update(p - self.carrier_reference, frame.timestamp)
+                self.carrier_reference = self.baseline.p90 - self.baseline.drift_db
+            scores = self.carrier.update(p - (self.carrier_reference + self.baseline.drift_db),
+                                         frame.timestamp)
             if scores is not None:
                 for start, stop in find_runs(scores >= self.carrier_threshold):
                     k = start + int(np.argmax(scores[start:stop]))
@@ -274,6 +311,22 @@ class BandClassifier:
             return x
         kernel = np.ones(n) / n
         return np.convolve(np.pad(x, n // 2, mode="edge"), kernel, mode="valid")[: x.size]
+
+    def spectrum(self) -> dict[str, Any]:
+        """Peak power per bin over the last ~20 sweeps and the learned floor (p90)."""
+        def clean(a: Optional[np.ndarray]) -> Optional[list]:
+            if a is None:
+                return None
+            return [None if not np.isfinite(v) else round(float(v), 1) for v in a]
+        peak = None
+        if self._recent:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)      # all-NaN bins
+                peak = np.nanmax(np.vstack(self._recent), axis=0)
+        return {"band": self.band.name, "start_mhz": self.band.start_mhz, "stop_mhz": self.band.stop_mhz,
+                "bin_mhz": self.band.bin_width_mhz, "sweeps": len(self._recent), "t": self.last_ts,
+                "peak": clean(peak), "floor": clean(self.baseline.p90),
+                "fhss_threshold_db": self.fp.threshold_db if self.band.fhss else None}
 
     # ------------------------------------------------------------------ #
     def _fhss(self, frame: SweepFrame, p: np.ndarray, mask: np.ndarray) -> Optional[RFDetection]:
@@ -309,12 +362,15 @@ class BandClassifier:
             ratio = np.zeros(len(mask))
         self._narrow_hist.append(narrow_now)
 
+        lin = np.power(10.0, p / 10.0) if fp.min_isolation_db > 0 else None
         for s, e in candidates:
             seg = p[s:e]
             k = s + int(np.nanargmax(seg))
             center = float(self.freqs[k])
             if any(lo <= center <= hi for lo, hi, _ in self._wifi_masks):
                 continue
+            if lin is not None and self._isolation_db(p, lin, s, e, k) < fp.min_isolation_db:
+                continue                     # a piece of a wider burst, not a lone hop
             if float(np.max(ratio[s:e])) > fp.stationary_ratio:
                 continue
             self._hops.append((t, center, float(p[k])))
@@ -339,6 +395,18 @@ class BandClassifier:
             details={"distinct_hops": distinct, "hops_in_window": len(self._hops),
                      "span_mhz": [round(lo, 1), round(hi, 1)]},
         )
+
+    def _isolation_db(self, p: np.ndarray, lin: np.ndarray, s: int, e: int, k: int) -> float:
+        """How far the spike at bin ``k`` stands above the rest of its capture slice (dB)."""
+        if self._slice is None:
+            w = max(self.fp.isolation_window_mhz, self.band.bin_width_mhz)
+            self._slice = np.floor((self.freqs - self.band.start_mhz) / w + 1e-9).astype(int)
+        others = self._slice == self._slice[k]
+        others[max(0, s - 1):e + 1] = False          # the spike itself and one guard bin each side
+        others &= np.isfinite(p)
+        if int(others.sum()) < 3:
+            return float("inf")                      # nothing to compare against
+        return float(p[k] - 10.0 * np.log10(float(lin[others].mean())))
 
     # ------------------------------------------------------------------ #
     def _vtx(self, frame: SweepFrame, p: np.ndarray, mask: np.ndarray) -> list[RFDetection]:
@@ -462,6 +530,10 @@ class RFClassifier:
     def calibration_status(self, now: Optional[float] = None) -> dict[str, float]:
         now = self._last_ts if now is None else now
         return {name: round(bc.baseline.progress(now), 2) for name, bc in self._per_band.items()}
+
+    def spectrum(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [bc.spectrum() for bc in self._per_band.values()]
 
     def frames_seen(self) -> dict[str, int]:
         return {name: bc.frames_seen for name, bc in self._per_band.items()}

@@ -5,6 +5,7 @@ Endpoints::
     GET  /                  HTML page (polls /api/status every 500 ms)
     GET  /api/status        JSON snapshot (+ health telemetry, + whether this client is authorised)
     GET  /api/health        health telemetry only
+    GET  /api/spectrum      latest peak power + learned floor per band (spectrum view)
     GET  /login             login form (only useful when a token is configured)
     POST /login             form field ``token`` -> session cookie (HttpOnly; SameSite=Strict)
     POST /logout            drop the session cookie
@@ -13,6 +14,8 @@ Endpoints::
     POST /api/recalibrate   re-learn the RF noise floor (~8 s)  |  dashboard.auth_token /
     POST /api/mute          toggle buzzer/relay mute            |  DRONE_DETECTOR_TOKEN
     POST /api/record        toggle raw sweep recording          |  is set
+    POST /api/mark          operator time mark {"label": ...} - open, like the read-only GETs,
+                            so the person flying on site can tap it without the token
     POST /api/whitelist     add a friendly drone: {"key": <detection>} or {"kind", "value"}
     DELETE /api/whitelist   remove an entry {"kind", "value"}  /
     GET  /api/whitelist     current whitelist entries
@@ -44,11 +47,13 @@ MAX_FORM_BYTES = 4096
 class DashboardController(Protocol):
     def status(self) -> dict[str, Any]: ...
     def health(self) -> dict[str, Any]: ...
+    def spectrum(self) -> dict[str, Any]: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def toggle_mute(self) -> bool: ...
     def recalibrate(self) -> bool: ...
     def toggle_recording(self) -> Optional[bool]: ...
+    def mark(self, label: Any) -> dict[str, Any]: ...
     def whitelist_entries(self) -> dict[str, Any]: ...
     def whitelist_add(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]: ...
     def whitelist_remove(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]: ...
@@ -139,16 +144,20 @@ PAGE = r"""<!doctype html>
 <title>Drone Detector</title>
 <style>
 :root{--bg:#0f1216;--panel:#171b21;--line:#262c35;--fg:#e6e9ee;--mute:#8a93a0;
---red:#e5484d;--green:#30a46c;--amber:#f5a524;--blue:#3e7bfa}
+--red:#e5484d;--green:#30a46c;--amber:#f5a524;--blue:#3e7bfa;--series:#338ced;--floor:#9c9c9c;--grid:#262c35}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:16px}
-header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+main{max-width:1100px;margin:0 auto;padding:14px}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.02em}
-.meta{color:var(--mute);font-size:12px}
-.meta b{color:var(--fg);font-weight:600}
-#banner{border-radius:10px;padding:28px 16px;text-align:center;font-size:clamp(26px,5vw,44px);
-font-weight:800;letter-spacing:.04em;transition:background .2s;margin-bottom:14px}
+.meta{color:var(--mute);font-size:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.meta b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+.pill{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.04em;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--mute)}
+.pill.ok{color:#7fd6a8;border-color:#1f5c40}.pill.bad{color:#ffb3b5;border-color:var(--red);background:#3a1416}
+.pill.warn{color:#ffd58a;border-color:#7a5410}.pill.site{color:#ffd58a;border-color:#7a5410}
+#banner{border-radius:12px;padding:22px 16px 18px;text-align:center;transition:background .2s;margin-bottom:12px}
+#state{font-size:clamp(26px,6vw,46px);font-weight:800;letter-spacing:.04em;line-height:1.1}
+#sub{font-size:13px;font-weight:600;margin-top:8px;opacity:.85}
 .weak{font-size:11px;padding:1px 6px;border-radius:4px;background:#f76b15;color:#1d0b00;margin-left:6px}
 #banner.CLEAR{background:var(--green);color:#04150c}
 #banner.CAL{background:var(--amber);color:#1d1300}
@@ -158,105 +167,176 @@ font-weight:800;letter-spacing:.04em;transition:background .2s;margin-bottom:14p
 #banner.POSS{background:#f76b15;color:#1d0b00}
 #banner.ALERT{background:var(--red);color:#fff;animation:pulse 1s infinite}
 @keyframes pulse{50%{filter:brightness(1.25)}}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
-button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;
-padding:9px 14px;font:600 13px system-ui,sans-serif;cursor:pointer}
+@media (prefers-reduced-motion:reduce){#banner.ALERT{animation:none}}
+#warn{background:#3a1416;border:1px solid var(--red);color:#ffb3b5;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px}
+#warn div+div{margin-top:4px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0}
+.card.bad{border-color:var(--red)}
+.card h3{margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:6px}
+.card .big{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+.card .big small{font-size:12px;font-weight:500;color:var(--mute)}
+.card .kv{font-size:12px;color:var(--mute);margin-top:2px;overflow-wrap:anywhere}
+.card .kv b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+.bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:5px}
+.bar i{display:block;height:100%;background:var(--amber)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
+button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;
+padding:10px 14px;min-height:42px;font:600 13px system-ui,sans-serif;cursor:pointer}
 button:hover{border-color:var(--mute)}
-button.primary{background:var(--blue);border-color:var(--blue)}
-button.danger{background:#3a1416;border-color:var(--red);color:#ffb3b5}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button.primary{background:var(--blue);border-color:var(--blue);color:#fff}
 button.on{background:var(--amber);color:#1d1300;border-color:var(--amber)}
-.label{color:var(--mute);font-size:12px;margin-right:4px}
-section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:14px}
-h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:0 0 10px}
+button.mark{flex:1 1 150px;min-height:48px;font-size:14px}
+button.mark.go{border-color:#1f5c40;color:#7fd6a8}
+button.mark.end{border-color:#7a5410;color:#ffd58a}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.rec{background:#3a1416;border-color:var(--red);color:#ffb3b5}
+input.txt{flex:2 1 180px;min-width:0;padding:10px;min-height:42px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--fg);font-size:14px}
+.label{color:var(--mute);font-size:12px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:0 0 10px;font-weight:600}
 .tw{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--mute);font-weight:500;font-size:12px}
 td.src{font-weight:700}
 .empty{color:var(--mute);padding:10px 8px}
-.cal{display:flex;gap:16px;flex-wrap:wrap}
-.bar{width:160px;height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:4px}
-.bar i{display:block;height:100%;background:var(--amber)}
-#log{font:12px ui-monospace,monospace;max-height:200px;overflow:auto;color:var(--mute)}
+#policy{font-size:12px;color:var(--mute);margin:-4px 0 12px}
+#policy b{color:var(--fg);font-weight:600}
+#log{font:12px ui-monospace,monospace;max-height:260px;overflow:auto;color:var(--mute)}
+#log div{padding:1px 0}
 #log div.d{color:#ffb3b5}
-#warn{background:#3a1416;border:1px solid var(--red);color:#ffb3b5;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px}
-#warn div+div{margin-top:4px}
-.sens{display:flex;gap:18px;flex-wrap:wrap;color:var(--mute);font-size:12px}
-.sens b{color:var(--fg);font-weight:600}
-#health{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--mute);margin:-4px 0 12px}
-#health span b{color:var(--fg);font-weight:600}
-#health span.bad,#health span.bad b{color:#ffb3b5}
-#health span.bad{background:#3a1416;border:1px solid var(--red);border-radius:5px;padding:0 6px}
+#log div.m{color:#9cc4ff}
 #auth{font-size:12px;color:var(--mute);margin-left:auto}
 #auth a,#auth button{color:var(--fg);font-size:12px}
-#auth button{padding:3px 8px}
-button:disabled{opacity:.45;cursor:not-allowed}
-button.rec{background:#3a1416;border-color:var(--red);color:#ffb3b5}
+#auth button{padding:3px 8px;min-height:0}
 .friendly{font-size:11px;padding:1px 6px;border-radius:4px;background:var(--green);color:#04150c;margin-left:6px;font-weight:700}
 tr.fr td{opacity:.75}
-button.wl{padding:3px 9px;font-size:11px}
-#wl div{display:flex;gap:8px;align-items:center;font-size:12px;padding:3px 0}
+button.wl{padding:3px 9px;font-size:11px;min-height:0}
+#wl div{display:flex;gap:8px;align-items:center;font-size:12px;padding:3px 0;flex-wrap:wrap}
 #wl code{background:var(--bg);padding:1px 6px;border-radius:4px}
 #wl .k{color:var(--mute);width:80px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--mute);margin-bottom:6px;align-items:center}
+.legend i{display:inline-block;width:22px;height:0;vertical-align:middle;margin-right:6px}
+.legend i.s{border-top:2px solid var(--series)}
+.legend i.f{border-top:2px dashed var(--floor)}
+.spec{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.chart{position:relative;min-width:0}
+.chart h4{margin:0 0 2px;font-size:12px;font-weight:600;color:var(--fg)}
+.chart h4 span{font-weight:400;color:var(--mute)}
+.chart svg{display:block;width:100%;touch-action:pan-y}
+.chart text{fill:var(--mute);font:11px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.tip{position:absolute;pointer-events:none;background:#0b0d10;border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:11px;color:var(--fg);white-space:nowrap;font-variant-numeric:tabular-nums;z-index:2}
+.tip span{color:var(--mute)}
 </style></head><body><main>
 <header><h1>Dual-Sensor Drone Detector</h1>
-<div class="meta">RF frames <b id="rf">-</b> · Wi-Fi pkts <b id="wf">-</b></div></header>
-<div id="health"></div>
-<div id="banner" class="STOP">CONNECTING…</div>
+<div class="meta"><span id="prof" class="pill">-</span><span>Detector clock <b id="clk">-</b></span><span id="conn" class="pill">connecting</span></div></header>
+<div id="banner" class="STOP" role="status" aria-live="polite"><div id="state">CONNECTING…</div><div id="sub"></div></div>
 <div id="warn" hidden></div>
+<div class="cards" id="health">
+<div class="card" id="c-rf"><h3>RF sensor (HackRF) <span class="pill" id="rf-pill">-</span></h3><div class="big" id="rf-big">-</div><div class="kv" id="rf-kv"></div><div id="cal"></div></div>
+<div class="card" id="c-wf"><h3>Wi-Fi sensor <span class="pill" id="wf-pill">-</span></h3><div class="big" id="wf-big">-</div><div class="kv" id="wf-kv"></div></div>
+<div class="card" id="c-rec"><h3>Recording <span class="pill" id="rec-pill">-</span></h3><div class="big" id="rec-big">-</div><div class="kv" id="rec-kv"></div></div>
+<div class="card" id="c-sys"><h3>Unit <span class="pill" id="sys-pill">-</span></h3><div class="big" id="sys-big">-</div><div class="kv" id="sys-kv"></div></div>
+</div>
+<div class="row" aria-label="Flight log">
+<button class="mark go" onclick="mark('drone ON')">MARK: DRONE ON</button>
+<button class="mark end" onclick="mark('drone OFF')">MARK: DRONE OFF</button>
+<input class="txt" id="marktxt" maxlength="80" placeholder="note, e.g. Tello 50 m pass" aria-label="Flight note" onkeydown="if(event.key==='Enter')noteMark()">
+<button onclick="noteMark()">MARK NOTE</button>
+<span class="label" id="markmsg"></span></div>
 <div class="row">
 <button class="primary ctl" onclick="post('start')">START</button>
 <button class="ctl" onclick="post('stop')">STOP</button>
-<button class="ctl" id="recal" onclick="post('recalibrate')" title="Re-learn the RF noise floor (about 8 s)">RECALIBRATE (8s)</button>
+<button class="ctl" id="recal" onclick="post('recalibrate')" title="Re-learn the RF noise floor (about 8 s). Do it with drones and controllers OFF.">RECALIBRATE (8s)</button>
 <button class="ctl" id="mute" onclick="post('mute')">MUTE BUZZER</button>
 <button class="ctl" id="rec" onclick="post('record')" hidden>START RECORDING</button>
 <span id="auth"></span>
 </div>
+<div id="policy"></div>
 <section><h2>Active detections</h2><div class="tw"><table>
-<thead><tr><th>Source</th><th>Type</th><th>Freq / Channel</th><th>RSSI</th><th>Last seen</th><th>Hits</th><th></th></tr></thead>
+<thead><tr><th>Source</th><th>Type</th><th>Freq / Channel</th><th>Strength</th><th>Last seen</th><th>Hits</th><th></th></tr></thead>
 <tbody id="det"></tbody></table></div></section>
-<section id="wlsec" hidden><h2>Friendly whitelist</h2><div id="wl"></div></section>
-<section id="calsec"><h2>RF baseline calibration</h2><div class="cal" id="cal"></div></section>
-<section><h2>Sensors</h2><div class="sens" id="sens"></div></section>
+<section id="specsec" hidden><h2>Live spectrum</h2>
+<div class="legend"><span><i class="s"></i>Strongest signal, last <span id="specn">20</span> sweeps</span><span><i class="f"></i>Learned noise floor</span><span>dB, uncalibrated · hover or tap for values</span></div>
+<div class="spec" id="spec"></div></section>
 <section><h2>Event log</h2><div id="log"></div></section>
+<section id="wlsec" hidden><h2>Friendly whitelist</h2><div id="wl"></div></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const pill=(el,cls,txt)=>{el.className='pill '+cls;el.textContent=txt};
+const dur=s=>{s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+' h '+m+' min':m?m+' min '+(s%60)+' s':s+' s'};
 async function post(p,body,method){try{const o={method:method||'POST',credentials:'same-origin'};
  if(body!==undefined){o.body=JSON.stringify(body);o.headers={'Content-Type':'application/json'}}
  const r=await fetch('/api/'+p,o);
  if(r.status===401){location.href='/login';return}
  if(!r.ok){try{const j=await r.json();alert(j.error||('error '+r.status))}catch(e){}}poll()}catch(e){}}
-let locked=false;
+async function mark(label){try{const r=await fetch('/api/mark',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})});
+ const j=await r.json();$('markmsg').textContent=j.ok?('saved "'+j.label+'"'+(j.recording_offset_s!=null?' at recording +'+j.recording_offset_s+' s':' (not recording)')):'NOT saved';poll()}catch(e){$('markmsg').textContent='NOT saved (no connection)'}}
+function noteMark(){mark($('marktxt').value||'mark');$('marktxt').value=''}
+let locked=false,lastOk=0,S=null;
 document.addEventListener('click',ev=>{const b=ev.target.closest('button[data-wl-add],button[data-wl-del]');if(!b||locked)return;
  if(b.dataset.wlAdd!==undefined){if(confirm('Whitelist '+b.dataset.label+' as a FRIENDLY drone?\nIt will no longer raise the alarm (other drones still will).'))post('whitelist',{key:b.dataset.wlAdd})}
  else{post('whitelist',{kind:b.dataset.kind,value:JSON.parse(b.dataset.value)},'DELETE')}});
 function cls(s){return s.startsWith('SENSORS')?'OFF':s.startsWith('DEGRADED')?'DEG':s.startsWith('DRONE')?'ALERT':s.startsWith('POSSIBLE')?'POSS':s.startsWith('CLEAR')?'CLEAR':s.startsWith('CALIB')?'CAL':'STOP'}
+function subline(s){const c=cls(s.state),en=s.sensors_enabled||{},both=[en.rf?'RF':'',en.wifi?'Wi-Fi':''].filter(Boolean).join(' + ')||'no sensor';
+ return c==='ALERT'?(s.muted?'Buzzer muted until the area clears':'Buzzer sounding'):c==='POSS'?'Unconfirmed signal · buzzer silent':
+ c==='CLEAR'?(s.state.includes('FRIENDLY')?'Only whitelisted drones in range':'No drone signals · '+both+' scanning'):
+ c==='CAL'?'Learning the noise floor · keep drones and controllers OFF':c==='DEG'?'One sensor is not delivering data · the other still scans':
+ c==='OFF'?'The detector is blind · check the HackRF and Wi-Fi adapter':'Sensors stopped · press START'}
 async function poll(){
- let s;try{s=await (await fetch('/api/status')).json()}catch(e){$('banner').className='STOP';$('banner').textContent='DISCONNECTED';return}
- $('banner').className=cls(s.state);$('banner').textContent=s.state;
- $('wf').textContent=s.wifi_packets;
- $('rf').textContent=Object.entries(s.rf_frames||{}).map(([k,v])=>k+':'+v).join(' ')||'-';
+ let s;try{s=await (await fetch('/api/status',{cache:'no-store'})).json()}catch(e){tick();return}
+ lastOk=Date.now();S=s;
+ $('banner').className=cls(s.state);$('state').textContent=s.state;$('sub').textContent=subline(s);
+ $('clk').textContent=s.clock||'-';
+ const P=s.policy||{};pill($('prof'),P.profile==='site'?'site':'',(P.profile||'-').toUpperCase()+' PROFILE');
+ const names={hopper:'frequency hoppers',analog_carrier:'analog video carrier',wideband_video:'wideband 5.8 GHz video',drone_wifi:'drone Wi-Fi / Remote ID',wifi_probe:'phones searching for a drone network'};
+ const red=Object.keys(names).filter(k=>P[k]==='red').map(k=>names[k]),am=Object.keys(names).filter(k=>P[k]==='amber').map(k=>names[k]);
+ $('policy').innerHTML='Buzzer sounds for: <b>'+esc(red.join(', ')||'nothing')+'</b>'+(am.length?' · amber only (silent): '+esc(am.join(', ')):'');
  const m=$('mute');m.className='ctl'+(s.muted?' on':'');m.textContent=s.muted?'UNMUTE BUZZER':'MUTE BUZZER';
  const rc=s.recording,rb=$('rec');rb.hidden=!rc;
- if(rc){rb.className='ctl'+(rc.recording?' rec':'');rb.textContent=rc.recording?'● STOP RECORDING':'START RECORDING';
-   rb.title=rc.recording?(rc.file+' · '+rc.total_mb+' / '+rc.max_total_mb+' MB'):'Record raw hackrf_sweep output to '+rc.directory}
+ if(rc){rb.className='ctl'+(rc.recording?' rec':'');rb.textContent=rc.recording?'● STOP RECORDING':'START RECORDING'}
  const a=s.auth||{};locked=!!(a.required&&!a.ok);
  document.querySelectorAll('button.ctl,button.wl').forEach(b=>b.disabled=locked);
  $('auth').innerHTML=!a.required?'':locked?'🔒 controls locked · <a href="/login">log in</a>'
    :'🔓 <form method="post" action="/logout" style="display:inline"><button>log out</button></form>';
- const h=s.health||{},hp=[];
- if(h.rf_running){hp.push([h.rf_stale,'RF <b>'+(h.rf_fps??'-')+'</b> sweeps/s · last <b>'+(h.seconds_since_last_sweep==null?'never':h.seconds_since_last_sweep+' s')+'</b> ago'+(h.rf_stale?' · RF STALE':'')])}
- hp.push([h.cpu_temp_c!=null&&h.cpu_temp_c>=80,'CPU <b>'+esc(h.cpu_temp||'N/A')+'</b>']);
- hp.push([h.disk_low,'Disk <b>'+(h.disk_free_mb==null?'N/A':Math.round(h.disk_free_mb)+' MB ('+h.disk_free_pct+'%)')+'</b> free']);
- $('health').innerHTML=hp.map(([bad,t])=>`<span class="${bad?'bad':''}">${t}</span>`).join('');
+ const h=s.health||{},sens=s.sensors||[],en=s.sensors_enabled||{};
+ // RF card
+ const rf=sens.find(x=>x.source==='hackrf'),cal=Object.entries(s.calibration||{}),calib=cal.some(([b,p])=>p<1);
+ if(!en.rf){pill($('rf-pill'),'','OFF');$('rf-big').textContent='disabled';$('rf-kv').textContent='';$('cal').innerHTML=''}
+ else{const bad=h.rf_stale||(rf&&rf.error);$('c-rf').className='card'+(bad?' bad':'');
+  pill($('rf-pill'),!s.running?'':bad?'bad':calib?'warn':'ok',!s.running?'STOPPED':h.rf_stale?'RF STALE':bad?'FAULT':calib?'CALIBRATING':'SCANNING');
+  $('rf-big').innerHTML=(h.rf_fps??'-')+' <small>sweeps/s</small>';
+  $('rf-kv').innerHTML='last sweep <b>'+(h.seconds_since_last_sweep==null?'never':h.seconds_since_last_sweep+' s')+'</b> ago · each band every <b>'+(h.band_revisit_s??'-')+' s</b><br>'+
+   Object.entries(s.rf_frames||{}).map(([k,v])=>esc(k)+' GHz <b>'+v+'</b>').join(' · ')+(rf?'<br>gain LNA '+rf.lna+' / VGA '+rf.vga+' · amp '+(rf.amp?'ON':'off')+(rf.stalls?' · <b>'+rf.stalls+'</b> stalls recovered':''):'');
+  $('cal').innerHTML=calib?cal.map(([b,p])=>`<div class="kv">${esc(b)} GHz floor ${p>=1?'learned':Math.round(p*100)+'%'}<div class="bar"><i style="width:${p*100}%"></i></div></div>`).join(''):''}
+ // Wi-Fi card
+ const wf=sens.find(x=>x.source==='wifi-live');
+ if(!en.wifi){pill($('wf-pill'),'','OFF');$('wf-big').textContent='disabled';$('wf-kv').textContent=''}
+ else if(!wf){pill($('wf-pill'),'','STOPPED');$('wf-big').textContent='-';$('wf-kv').textContent=''}
+ else{const bad=!!wf.error||wf.ready===false,quiet=!!wf.warning;$('c-wf').className='card'+(bad?' bad':'');
+  pill($('wf-pill'),bad?'bad':quiet?'warn':'ok',bad?'OFFLINE':quiet?'NO FRAMES':'SNIFFING');
+  $('wf-big').innerHTML=(wf.captured??s.wifi_packets)+' <small>frames</small>';
+  $('wf-kv').innerHTML='last frame <b>'+(wf.quiet_s==null?'-':wf.quiet_s+' s')+'</b> ago · channel <b>'+(wf.channel??'-')+'</b> of '+wf.channels+'<br>'+esc(wf.interface)+(wf.dropped?' · <b>'+wf.dropped+'</b> dropped':'')+' · 2.4 GHz'+((wf.pruned||[]).some(c=>c>14)?' only (adapter has no 5 GHz)':' + 5 GHz')}
+ // Recording card
+ if(!rc){pill($('rec-pill'),'','N/A');$('rec-big').textContent='-';$('rec-kv').textContent=''}
+ else{pill($('rec-pill'),rc.recording?'bad':'',rc.recording?'● REC':'OFF');
+  $('rec-big').innerHTML=rc.total_mb+' <small>/ '+Math.round(rc.max_total_mb)+' MB</small>';
+  $('rec-kv').innerHTML=rc.recording?esc(rc.file||'')+'<br>running <b>'+(rc.first_line_epoch?dur(Date.now()/1000-rc.first_line_epoch):'-')+'</b>'+(rc.wifi_frames!=null?' · <b>'+rc.wifi_frames+'</b> Wi-Fi frames':''):'not recording · '+rc.files+' file'+(rc.files===1?'':'s')+' kept'}
+ // Unit card
+ const hot=h.cpu_temp_c!=null&&h.cpu_temp_c>=80,sb=hot||h.disk_low;$('c-sys').className='card'+(sb?' bad':'');
+ pill($('sys-pill'),sb?'bad':'ok',hot?'HOT':h.disk_low?'DISK LOW':'OK');
+ $('sys-big').innerHTML=esc(h.cpu_temp||'N/A')+' <small>CPU</small>';
+ $('sys-kv').innerHTML='disk <b>'+(h.disk_free_mb==null?'N/A':(h.disk_free_mb/1024).toFixed(1)+' GB ('+h.disk_free_pct+'%)')+'</b> free<br>running for <b>'+dur(s.uptime_s||0)+'</b>';
  const d=s.detections||[];
  $('det').innerHTML=d.length?d.map(x=>{const dt=x.details||{},fr=dt.friendly;
    const badge=fr?` <span class="friendly" title="${esc(dt.friendly_reason)}">FRIENDLY</span>`:dt.indicator==='weak'?' <span class="weak">unconfirmed</span>':'';
    const btn=x.whitelistable?`<button class="wl" data-wl-add="${esc(x.key)}" data-label="${esc(x.type)}"${locked?' disabled':''}>Whitelist</button>`:'';
    return `<tr class="${fr?'fr':''}"><td class="src">${esc(x.source)}</td><td>${esc(x.type)}${badge}</td><td>${esc(x.freq)}</td>`+
-   `<td>${x.rssi_dbm==null?'-':x.rssi_dbm+' dBm'}</td><td>${x.age_s}s ago</td><td>${x.count}</td><td>${btn}</td></tr>`}).join('')
+   `<td>${x.rssi_dbm==null?'-':x.rssi_dbm+(x.source==='RF'?' dB':' dBm')}</td><td>${x.age_s}s ago</td><td>${x.count}</td><td>${btn}</td></tr>`}).join('')
    :'<tr><td colspan="7" class="empty">No drones detected</td></tr>';
  const W=s.whitelist||{},we=W.entries||{},rows=[];
  const lbl={macs:'MAC',ssids:'SSID',remote_ids:'Remote ID',rf_masks:'RF mask'};
@@ -264,18 +344,51 @@ async function poll(){
    const txt=k==='rf_masks'?`${v.band} GHz ${v.center_mhz} ± ${v.half_width_mhz} MHz${v.label?' · '+v.label:''}`:v;
    rows.push(`<div><span class="k">${lbl[k]}</span><code>${esc(txt)}</code><button class="wl" data-wl-del data-kind="${k}" data-value="${esc(JSON.stringify(v))}"${locked?' disabled':''} title="Remove from whitelist">✕ remove</button></div>`)}
  $('wlsec').hidden=!W.enabled;$('wl').innerHTML=rows.join('')||'<div class="k" style="width:auto">No friendly drones. Use the Whitelist button next to a detection.</div>';
- const c=Object.entries(s.calibration||{});$('calsec').hidden=!c.length;
- $('cal').innerHTML=c.map(([b,p])=>`<div>${esc(b)} GHz · ${p>=1?'calibrated':Math.round(p*100)+'%'}<div class="bar"><i style="width:${p*100}%"></i></div></div>`).join('');
  const w=s.errors||[];$('warn').hidden=!w.length;$('warn').innerHTML=w.map(e=>`<div>⚠ ${esc(e)}</div>`).join('');
- $('sens').innerHTML=(s.sensors||[]).map(x=>{const kv=[];
-   if(x.channel!=null)kv.push('ch '+x.channel);if(x.captured!=null)kv.push(x.captured+' pkts');
-   if(x.dropped)kv.push(x.dropped+' dropped');if(x.pruned&&x.pruned.length)kv.push('pruned '+x.pruned.join(','));
-   if(x.amp!=null)kv.push('amp '+(x.amp?'ON':'off')+' · LNA '+x.lna+' · VGA '+x.vga);if(x.bursts!=null)kv.push(x.bursts+' bursts');
-   if(x.live_floor_db)kv.push('floor '+Object.entries(x.live_floor_db).map(([k,v])=>k+':'+v).join(' '));
-   return `<div><b>${esc(x.source)}</b> ${esc(kv.join(' · ')||'running')}</div>`}).join('')||'—';
- $('log').innerHTML=(s.history||[]).map(h=>`<div class="${h.event==='DETECTED'?'d':''}">${new Date(h.t*1000).toLocaleTimeString()} ${esc(h.event)} [${esc(h.source)}] ${esc(h.type)} @ ${esc(h.freq)}${h.details&&h.details.friendly?' (FRIENDLY)':h.details&&h.details.indicator==='weak'?' (unconfirmed)':''}</div>`).join('');
+ $('log').innerHTML=(s.history||[]).map(h=>`<div class="${h.event==='DETECTED'?'d':h.event==='MARK'?'m':''}">${new Date(h.t*1000).toLocaleTimeString()} ${esc(h.event)} [${esc(h.source)}] ${esc(h.type)} @ ${esc(h.freq)}${h.details&&h.details.friendly?' (FRIENDLY)':h.details&&h.details.indicator==='weak'?' (unconfirmed)':''}</div>`).join('')||'<div>No events yet</div>';
+ tick();
 }
-setInterval(poll,500);poll();
+function tick(){const age=lastOk?(Date.now()-lastOk)/1000:1e9;
+ if(age>3){pill($('conn'),'bad',lastOk?'NO CONNECTION '+Math.round(age)+' s':'NO CONNECTION');
+  $('banner').className='STOP';$('state').textContent='DISCONNECTED';$('sub').textContent='This page cannot reach the detector · the detector itself may still be running'}
+ else pill($('conn'),'ok','LIVE')}
+// ---- live spectrum: one small chart per band, shared legend, crosshair tooltip ----
+let VW=600;const VH=180,ML=34,MR=8,MT=8,MB=20,charts={};
+function niceStep(span){const per=VW/span;return per>3?20:per>1.2?50:100}
+function drawBand(b){
+ let c=charts[b.band];
+ if(!c){const div=document.createElement('div');div.className='chart';
+  div.innerHTML=`<h4>${esc(b.band)} GHz <span>${b.start_mhz}–${b.stop_mhz} MHz</span></h4><svg height="${VH}" role="img" aria-label="${esc(b.band)} GHz spectrum: strongest recent signal and learned noise floor"></svg><div class="tip" hidden></div>`;
+  $('spec').appendChild(div);c=charts[b.band]={div,svg:div.querySelector('svg'),tip:div.querySelector('.tip'),hover:null};
+  const mv=ev=>{const r=c.svg.getBoundingClientRect();c.hover=(ev.touches?ev.touches[0].clientX:ev.clientX)-r.left;drawBand(c.data)};
+  c.svg.addEventListener('mousemove',mv);c.svg.addEventListener('touchstart',mv,{passive:true});c.svg.addEventListener('touchmove',mv,{passive:true});
+  c.svg.addEventListener('mouseleave',()=>{c.hover=null;drawBand(c.data)})}
+ VW=Math.max(260,Math.round(c.svg.getBoundingClientRect().width)||600);c.svg.setAttribute('viewBox','0 0 '+VW+' '+VH);
+ c.data=b;const pk=b.peak||[],fl=b.floor||[],n=Math.max(pk.length,fl.length);if(!n){c.svg.innerHTML='';return}
+ const vals=pk.concat(fl).filter(v=>v!=null);let lo=Math.floor((Math.min(...vals)-3)/10)*10,hi=Math.ceil((Math.max(...vals)+3)/10)*10;if(hi-lo<30)hi=lo+30;
+ const X=i=>ML+(i+.5)/n*(VW-ML-MR),Y=v=>MT+(hi-v)/(hi-lo)*(VH-MT-MB);
+ const path=a=>{let d='',pen=false;a.forEach((v,i)=>{if(v==null){pen=false;return}d+=(pen?'L':'M')+X(i).toFixed(1)+' '+Y(v).toFixed(1);pen=true});return d};
+ let g='';
+ for(let v=lo;v<=hi;v+=10)g+=`<line x1="${ML}" x2="${VW-MR}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)" stroke-width="1"/><text x="${ML-5}" y="${Y(v)+3}" text-anchor="end">${v}</text>`;
+ const st=niceStep(b.stop_mhz-b.start_mhz);
+ for(let f=Math.ceil(b.start_mhz/st)*st;f<=b.stop_mhz;f+=st){const x=ML+(f-b.start_mhz)/(b.stop_mhz-b.start_mhz)*(VW-ML-MR);g+=`<text x="${x}" y="${VH-5}" text-anchor="middle">${f}</text>`}
+ // active RF detections in this band: a marker at their centre (state colours, labelled in the table above)
+ for(const d of ((S&&S.detections)||[])){const dt=d.details||{};if(d.source!=='RF'||String(dt.band)!==String(b.band)||dt.center_mhz==null)continue;
+  const x=ML+(dt.center_mhz-b.start_mhz)/(b.stop_mhz-b.start_mhz)*(VW-ML-MR),col=dt.friendly?'var(--green)':dt.indicator==='weak'?'#f76b15':'var(--red)';
+  g+=`<line x1="${x}" x2="${x}" y1="${MT}" y2="${VH-MB}" stroke="${col}" stroke-width="1.5" opacity=".8"/><path d="M${x-4} ${MT}h8l-4 6z" fill="${col}"/>`}
+ g+=`<path d="${path(fl)}" fill="none" stroke="var(--floor)" stroke-width="1.5" stroke-dasharray="4 3" stroke-linejoin="round"/>`;
+ g+=`<path d="${path(pk)}" fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+ if(c.hover!=null&&c.hover>=ML&&c.hover<=VW-MR){const i=Math.min(n-1,Math.max(0,Math.floor((c.hover-ML)/(VW-ML-MR)*n))),x=X(i);
+  g+=`<line x1="${x}" x2="${x}" y1="${MT}" y2="${VH-MB}" stroke="var(--mute)" stroke-width="1"/>`;
+  if(pk[i]!=null)g+=`<circle cx="${x}" cy="${Y(pk[i])}" r="4" fill="var(--series)" stroke="var(--panel)" stroke-width="2"/>`;
+  const f=(b.start_mhz+(i+.5)*b.bin_mhz).toFixed(1),ex=pk[i]!=null&&fl[i]!=null?(pk[i]-fl[i]).toFixed(1):null;
+  c.tip.hidden=false;c.tip.innerHTML=`<b>${f} MHz</b><br><span>signal</span> ${pk[i]??'-'} dB<br><span>floor</span> ${fl[i]??'-'} dB`+(ex!=null?`<br><span>above floor</span> ${ex>0?'+':''}${ex} dB`:'');
+  const fx=x/VW*100;c.tip.style.top='22px';c.tip.style.left=fx<60?'calc('+fx+'% + 10px)':'';c.tip.style.right=fx<60?'':'calc('+(100-fx)+'% + 10px)'}
+ else c.tip.hidden=true;
+ c.svg.innerHTML=g}
+async function pollSpec(){if(document.hidden)return;let j;try{j=await (await fetch('/api/spectrum',{cache:'no-store'})).json()}catch(e){return}
+ const bs=(j.bands||[]).filter(b=>b.peak);$('specsec').hidden=!bs.length;if(bs.length)$('specn').textContent=bs[0].sweeps;bs.forEach(drawBand)}
+setInterval(poll,500);setInterval(tick,1000);setInterval(pollSpec,1000);poll();pollSpec();
 </script></body></html>
 """
 
@@ -331,6 +444,8 @@ def make_handler(ctrl: DashboardController, auth: DashboardAuth):
                 self._json(st)
             elif path == "/api/health":
                 self._json(ctrl.health())
+            elif path == "/api/spectrum":
+                self._json(ctrl.spectrum())
             elif path == "/api/whitelist":
                 self._json(ctrl.whitelist_entries())
             elif path == "/login":
@@ -363,6 +478,10 @@ def make_handler(ctrl: DashboardController, auth: DashboardAuth):
                 return
             if not path.startswith("/api/"):
                 self._json({"error": "not found"}, 404)
+                return
+            if path == "/api/mark":          # harmless, and the pilot on site has no token
+                payload = self._json_body(body) or {}
+                self._json(ctrl.mark(payload.get("label")))
                 return
             if not auth.authorised(self.headers):
                 self._json({"error": "unauthorized", "login": "/login"}, 401,

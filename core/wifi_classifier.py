@@ -46,8 +46,10 @@ DRONE_OUIS: dict[str, str] = {
     "00:26:7e": "Parrot",
     "a0:14:3d": "Parrot",
     "90:3a:e6": "Parrot",
-    "3c:22:fb": "Skydio",
-    "ec:5b:73": "Autel",
+    "38:1d:14": "Skydio",
+    # Removed after checking the IEEE registry: 3c:22:fb is Apple (it made every
+    # such MacBook a "Skydio" alarm) and ec:5b:73 is not Autel.  Autel drones are
+    # still caught by their "Autel-" network name.
 }
 
 SSID_VENDORS: dict[str, str] = {

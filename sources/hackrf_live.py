@@ -11,6 +11,10 @@ waits for the ``N`` sweeps to finish: it terminates the running process at once.
 
 Failure handling:
 * ``hackrf_sweep`` missing      -> fatal, clear install hint (``sudo pacman -S hackrf``)
+* ``hackrf_sweep`` hangs        -> it sometimes stops delivering data without exiting
+                                   (seen on the Pi: alive for 20 min, no output).  A
+                                   watchdog kills it after ``stall_s`` seconds of
+                                   silence and the band cycle starts again.
 * HackRF unplugged / busy       -> keep retrying every ``retry_s`` seconds and
                                    expose the error via ``status()`` so the
                                    dashboard shows it; resumes automatically
@@ -47,7 +51,7 @@ class HackRFLive(RFSource):
                  amp: int = 0, sweeps_per_band: int = DEFAULT_SWEEPS_PER_BAND,
                  serial: Optional[str] = None, bias_tee: bool = False, retry_s: float = 2.0,
                  extra_args: Optional[list[str]] = None, sweeps_per_burst: Optional[int] = None,
-                 **_ignored):
+                 stall_s: float = 6.0, **_ignored):
         super().__init__()
         self.bands = bands
         self.binary = binary
@@ -69,6 +73,11 @@ class HackRFLive(RFSource):
         self._proc_lock = threading.Lock()
         self._stderr: deque[str] = deque(maxlen=30)
         self.last_error: Optional[str] = None
+        self.stall_s = float(stall_s or 0)        # 0 = no watchdog
+        self.stalls = 0
+        self._last_line = time.monotonic()
+        self._stalled = False
+        self._watchdog: Optional[threading.Thread] = None
         self.bursts = 0
         self.frames_out = {b.name: 0 for b in bands}
         self._validate()
@@ -125,12 +134,15 @@ class HackRFLive(RFSource):
                                           stderr=subprocess.PIPE, text=True, bufsize=1,
                                           start_new_session=True)
             proc = self._proc
+            self._last_line = time.monotonic()
+            self._stalled = False
         t_err = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
         t_err.start()
         produced = 0
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
+                self._last_line = time.monotonic()
                 if self.stopped:
                     break
                 rec = self.recorder
@@ -149,6 +161,8 @@ class HackRFLive(RFSource):
             self._terminate(proc)
             t_err.join(timeout=1)
         rc = proc.returncode
+        if self._stalled and not self.stopped:
+            raise RuntimeError(f"hackrf_sweep stopped delivering data for {self.stall_s:.0f} s - restarted it")
         if produced == 0 and not self.stopped:
             tail = " | ".join(list(self._stderr)[-3:]) or f"exit code {rc}"
             raise RuntimeError(f"hackrf_sweep produced no data ({tail})")
@@ -162,8 +176,22 @@ class HackRFLive(RFSource):
                 proc.kill()
                 proc.wait(timeout=2)
 
+    def _watch(self) -> None:
+        """Kill a ``hackrf_sweep`` that is alive but silent for ``stall_s`` seconds."""
+        while not self._stop.wait(1.0):
+            with self._proc_lock:
+                proc = self._proc
+                if (proc is not None and proc.poll() is None and not self._stalled
+                        and time.monotonic() - self._last_line > self.stall_s):
+                    self._stalled = True
+                    self.stalls += 1
+                    self._terminate(proc)
+
     def frames(self) -> Iterator[SweepFrame]:
         self.resolve_binary()  # fail fast with an install hint
+        if self.stall_s > 0 and self._watchdog is None:
+            self._watchdog = threading.Thread(target=self._watch, name="hackrf-watchdog", daemon=True)
+            self._watchdog.start()
         reported = None
         while not self.stopped:
             for band in self.bands:
@@ -205,4 +233,4 @@ class HackRFLive(RFSource):
 
     def status(self) -> dict:
         return {"source": self.name, "bursts": self.bursts, "frames": dict(self.frames_out),
-                "error": self.last_error, "amp": self.amp, "lna": self.lna_gain, "vga": self.vga_gain}
+                "error": self.last_error, "stalls": self.stalls, "amp": self.amp, "lna": self.lna_gain, "vga": self.vga_gain}

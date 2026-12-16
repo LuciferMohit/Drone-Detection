@@ -7,7 +7,9 @@ Not every detector is equally specific.  A narrowband frequency hopper in the
 like to ``hackrf_sweep`` - but Bluetooth (phone <-> smartwatch, earbuds),
 wireless keyboards/mice and cordless gear look identical at 500 kHz / ~10 Hz
 sweep resolution.  Those detections are therefore *weak*: on their own they
-raise the amber ``POSSIBLE DRONE`` state (logged, no buzzer).  The red
+raise the amber ``POSSIBLE DRONE`` state (logged, no buzzer).  So does a probe
+request that only asks for a drone network name (``WIFI:PROBE:*``): it comes
+from a phone that once joined such a drone, not from the drone.  The red
 ``DRONE IN VICINITY!`` alarm needs at least one *strong* detection: a 5.8 GHz
 VTX/downlink, a drone Wi-Fi network (OUI/SSID) or a Remote ID broadcast.
 Which keys count as weak is configurable (``weak_key_prefixes``).
@@ -46,7 +48,7 @@ SENSOR_FAULT_LABEL = {"RF": "RF STALE", "WI-FI": "WI-FI OFFLINE"}
 LEVEL_CLEAR, LEVEL_POSSIBLE, LEVEL_ALERT = 0, 1, 2
 
 # Detection keys that can only raise the amber POSSIBLE state on their own.
-DEFAULT_WEAK_KEY_PREFIXES: tuple[str, ...] = ("RF:FHSS:", "RF:CARRIER:")
+DEFAULT_WEAK_KEY_PREFIXES: tuple[str, ...] = ("RF:FHSS:", "RF:CARRIER:", "WIFI:PROBE:")
 
 
 class AlertSinkLike(Protocol):
@@ -192,9 +194,15 @@ class DetectorEngine:
             for key in [k for k, ev in self.active.items() if ev.source == "RF"]:
                 ev = self.active.pop(key)
                 self.history.appendleft({"t": now, "event": "LOST", **ev.to_dict(now)})
-                for cb in self.listeners:
-                    cb("lost", ev)
+                self._emit("lost", ev)
             self._settle_level()
+
+    def _emit(self, kind: str, ev: DetectionEvent) -> None:
+        for cb in self.listeners:
+            try:
+                cb(kind, ev)
+            except Exception as exc:  # noqa: BLE001 - a broken logger must not stop detection
+                print(f"[engine] listener error: {exc}")
 
     # ------------------------------------------------------------------ #
     # Inputs
@@ -253,8 +261,14 @@ class DetectorEngine:
                                    "context": h.context}
         if h.remote_id:
             details["remote_id"] = {k: v for k, v in h.remote_id.items() if k != "messages"}
+        # A probe request that merely *asks* for a drone network name comes from a
+        # phone/tablet that once joined that drone - it does not prove the drone is
+        # here.  It gets its own key so it can be weak (amber) by default.
+        probe_only = h.frame_type == "ProbeReq" and h.vectors == ["SSID"]
+        if probe_only:
+            typ = f"Device searching for {h.ssid} (drone may be absent)"
         return DetectionEvent(
-            key=f"WIFI:{h.mac}", source="Wi-Fi", type=typ,
+            key=f"WIFI:PROBE:{h.mac}" if probe_only else f"WIFI:{h.mac}", source="Wi-Fi", type=typ,
             freq_label=f"ch {h.channel}" if h.channel else "?",
             rssi_dbm=h.rssi_dbm, first_seen=h.timestamp, last_seen=h.timestamp,
             details=details,
@@ -370,8 +384,7 @@ class DetectorEngine:
         self.history.appendleft({"t": ev.first_seen, "event": "DETECTED", **ev.to_dict(ev.first_seen)})
         if not self.is_friendly(ev):
             self._alarm_new_threat(ev)
-        for cb in self.listeners:
-            cb("detected", ev)
+        self._emit("detected", ev)
         return ev
 
     def _tick_locked(self, now: float) -> None:
@@ -385,8 +398,7 @@ class DetectorEngine:
         for k in expired:
             ev = self.active.pop(k)
             self.history.appendleft({"t": now, "event": "LOST", **ev.to_dict(now)})
-            for cb in self.listeners:
-                cb("lost", ev)
+            self._emit("lost", ev)
         self._settle_level()
 
     # ------------------------------------------------------------------ #

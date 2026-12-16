@@ -289,3 +289,99 @@ def test_health_measures_band_revisit_and_warns():
     clk[0] += 30                               # an outage is not a revisit gap
     hm.note_frame("2.4")
     assert hm.snapshot()["band_revisit_s"] < 10
+
+
+# --------------------------------------------------------------------------- #
+# Unattended recovery: a failed sensor is retried until it works again
+# --------------------------------------------------------------------------- #
+def _retry_app(tmp_path):
+    import main
+    cfg = main.load_config(os.path.join(ROOT, "config", "settings.yaml"))
+    cfg = main.deep_merge(cfg, {"alerts": {"sound": False}, "health": {"sensor_retry_s": 0.05},
+                                "logging": {"csv": False, "directory": str(tmp_path)},
+                                "whitelist": {"path": str(tmp_path / "wl.json")},
+                                "rf": {"enabled": False, "record_raw_dir": str(tmp_path / "rec")}})
+    return main.App(cfg)
+
+
+def _wait(cond, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_wifi_sensor_is_retried_until_it_recovers(tmp_path):
+    from sources.base import WiFiSource
+    app = _retry_app(tmp_path)
+    built = []
+
+    class Flaky(WiFiSource):
+        name = "wifi-live"
+
+        def __init__(self, fail):
+            super().__init__()
+            self.fail, self.ready = fail, False
+
+        def packets(self):
+            if self.fail:
+                raise RuntimeError("Wi-Fi interface 'wlanmon' does not exist")
+            self.ready = True
+            while not self.stopped:
+                time.sleep(0.02)
+            return
+            yield  # pragma: no cover - makes this a generator
+
+    def make():
+        src = Flaky(fail=len(built) < 3)        # adapter missing for the first three tries
+        built.append(src)
+        return [src]
+
+    app._make_wifi = make
+    try:
+        app.start()
+        app._started_at -= 60                    # skip the start-up grace period
+        assert _wait(lambda: len(built) >= 2 and "wifi" in app._faults)
+        assert "does not exist" in app.errors[0] and "retrying" in app.errors[0]
+        assert app.check_sensor_health() == HEALTH_OFFLINE          # retrying = not sniffing
+        assert _wait(lambda: built[-1].ready)
+        assert len(built) == 4 and app.wifi_sources == [built[-1]]
+        assert app.check_sensor_health() == HEALTH_OK
+        assert app.errors == []                                     # fault cleared on recovery
+        assert app.dead_sensor_threads() == []
+        app.stop()
+        assert all(not t.is_alive() for t in app._threads)          # a stop ends the retry loop
+        n = len(built)
+        time.sleep(0.2)
+        assert len(built) == n
+    finally:
+        app.shutdown()
+
+
+def test_dead_worker_is_reported_for_restart(tmp_path):
+    app = _retry_app(tmp_path)
+    try:
+        app.engine.start()
+        app._halt.clear()
+        t = threading.Thread(target=lambda: None, name="wifi-live")
+        t.start()
+        t.join()
+        app._threads = [t]
+        assert app.dead_sensor_threads() == ["wifi-live"]
+        app._halt.set()                                             # stopping on purpose
+        assert app.dead_sensor_threads() == []
+    finally:
+        app.shutdown()
+
+
+def test_broken_listener_does_not_stop_detection():
+    eng = DetectorEngine(BANDS, rf_enabled=False)
+    eng.listeners.append(lambda kind, ev: 1 / 0)
+    eng.start()
+    sim = WiFiSimulator(seed=1)
+    sim.inject("tello", start=T0)
+    for ts, pkt in sim.step(T0, T0 + 2.0):
+        eng.process_wifi(pkt, ts)
+    assert eng.state == STATE_ALERT
