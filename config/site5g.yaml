@@ -1,0 +1,39 @@
+# Field-site TEST profile "5 GHz": the HackRF leaves 2.4 GHz to the Wi-Fi adapter
+# and scans only
+#   5.1 GHz (5150-5250 MHz)  - DJI O3/O4 links where the country allows 5.1 GHz
+#   5.8 GHz (5645-5945 MHz)  - analog FPV video (bands E/R/A/B/F) and DJI/others
+#                              on 5725-5850 MHz
+# The USB Wi-Fi adapter keeps watching 2.4 GHz for Wi-Fi drones (names, vendor
+# addresses, Remote ID).  RC controllers (ELRS/FrSky/FlySky) and DJI on 2.4 GHz
+# are NOT seen in this profile - that is the price of dropping the Bluetooth false
+# alarms.  Recording is on, so the 5.1 GHz data can be checked after the test.
+#
+# Stack it on the Pi overlay:
+#   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site5g.yaml
+# or switch the service:   sudo bash deploy/pi/use_profile.sh site5g
+#
+# Why the numbers (field test 20 Dec 2026, field-20261220/reports/):
+#  - 2.4 GHz caused every false red alarm (Bluetooth-like hopper all day).
+#  - carrier.window_sweeps 20: video coverage 93.5% -> 97.3% in replay, 0 false.
+#  - sweeps_per_band 120: with only two 5 GHz bands, a longer dwell spends more of
+#    the time on 5.8 GHz (~60% instead of 48%) and every revisit stays well
+#    inside rf_hold_s.
+#  - 5.1 GHz wideband detections are AMBER: never tested on a real DJI link, and
+#    5 GHz Wi-Fi channels 36-48 share this range.  Keep the hotspot on 2.4 GHz.
+
+rf:
+  record_raw_enabled: true
+  record_max_total_mb: 8192
+  sweeps_per_band: 120
+  bands:                        # replaces the whole list (lists are not merged)
+    - { name: "5.1", start_mhz: 5150, stop_mhz: 5250, fhss: false, vtx: true }
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true }
+  carrier:
+    window_sweeps: 20
+  fhss:
+    threshold_db: 11.0
+  vtx:
+    threshold_db: 3.0
+
+engine:
+  weak_key_prefixes: ["WIFI:PROBE:", "RF:VTX:5.1:"]

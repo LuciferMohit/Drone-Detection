@@ -86,6 +86,22 @@ def test_site_profile_keeps_wifi_makes_rf_red_and_records():
     assert main.hackrf_kwargs(cfg)["sweeps_per_band"] >= cfg["rf"]["carrier"]["window_sweeps"]
 
 
+def test_site5g_profile_scans_only_5ghz_and_keeps_wifi():
+    cfg = _cfg("pi.yaml", "site5g.yaml", extra={"wifi": {"enabled": True}})
+    names = [b.name for b in main.build_bands(cfg)]
+    assert names == ["5.1", "5.8"]                    # 2.4 GHz is left to the Wi-Fi adapter
+    assert cfg["wifi"]["enabled"] is True and cfg["rf"]["record_raw_enabled"] is True
+    eng = main.build_engine(cfg)
+    eng.start()
+    for key, weak in (("RF:CARRIER:5.8:5845", False), ("RF:VTX:5.8:5800", False), ("RF:FHSS:5.8", False),
+                      ("RF:VTX:5.1:5200", True), ("WIFI:60:60:1f:00:00:01", False),
+                      ("WIFI:PROBE:da:a1:19:00:11:22", True)):
+        assert key.startswith(eng.weak_key_prefixes) is weak, key
+    assert main.hackrf_kwargs(cfg)["sweeps_per_band"] >= cfg["rf"]["carrier"]["window_sweeps"]
+    # each band is revisited well inside the RF hold time
+    assert main.estimated_band_revisit_s(cfg) + 1.5 < cfg["engine"]["rf_hold_s"]
+
+
 # --------------------------------------------------------------------------- #
 # Wi-Fi frame recorder
 # --------------------------------------------------------------------------- #
