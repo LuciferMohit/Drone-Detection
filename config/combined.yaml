@@ -1,0 +1,17 @@
+# Combined sweep: ONE hackrf_sweep process covers every band of the active profile
+# and is never restarted, so no band is ever blind (cycle mode watches 2.4 GHz only
+# ~16 % of the time and loses ~0.7 s per band switch).  Stack it LAST:
+#   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site.yaml --overlay config/combined.yaml
+# or:  sudo bash deploy/pi/use_profile.sh site combined
+#
+# Each band now gets one sweep every ~50 ms (2.4 + 5.8 GHz) to ~60 ms (2.4 + 5.1 +
+# 5.8 GHz) all the time, instead of bursts of ~80 sweeps/s on one band followed by
+# seconds of nothing.  Settings that count sweeps within a short time are adjusted:
+#  - fhss.window_s 1.5 -> 3.0: a hopper needs 6 distinct hops inside the window, and
+#    the window now holds ~50-60 sweeps of the band instead of up to ~120.
+# NOT yet field-tested on the Pi: check the sweep rate first (README / research plan
+# step 0) and compare its false alarms with the same profile in cycle mode.
+rf:
+  sweep_mode: combined
+  fhss:
+    window_s: 3.0

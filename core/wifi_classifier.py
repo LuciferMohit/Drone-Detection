@@ -65,6 +65,9 @@ SSID_VENDORS: dict[str, str] = {
     "Autel-": "Autel",
     "FPV-": "Generic FPV UAV",
     "SYMA-": "Syma",
+    # ExpressLRS firmware default access-point names (seen with the FPV quad, 20 Dec 2026).
+    "ExpressLRS RX": "ExpressLRS receiver (FPV drone in Wi-Fi mode)",
+    "ExpressLRS": "ExpressLRS radio (FPV) in Wi-Fi mode",
 }
 
 SSID_PATTERN = re.compile("^(" + "|".join(re.escape(k) for k in SSID_VENDORS) + ")")
@@ -231,6 +234,9 @@ class WiFiClassifier:
             alts = "|".join(re.escape(p) for p in extra_ssid_prefixes)
             self.ssid_re = re.compile(f"{SSID_PATTERN.pattern}|^({alts})")
         self.packets_seen = 0
+        # Drone network name last seen per transmitter address, so a later frame that
+        # only matches by vendor address keeps the drone's name in the log.
+        self._names: dict[str, tuple[str, Optional[str]]] = {}
 
     def classify(self, pkt, ts: Optional[float] = None) -> Optional[WiFiHit]:
         """Return a ``WiFiHit`` if the frame matches any drone vector."""
@@ -313,6 +319,12 @@ class WiFiClassifier:
             channel = ds_channel
 
         mac = matched_mac or (d.addr2 or d.addr3 or "??").lower()
+        if "SSID" in vectors and ssid and frame_type != "ProbeReq":
+            if len(self._names) > 1024:
+                self._names.clear()
+            self._names[mac] = (ssid, vendor)
+        elif ssid is None and mac in self._names:
+            ssid, vendor = self._names[mac][0], self._names[mac][1] or vendor
         return WiFiHit(
             timestamp=ts, mac=mac, vectors=vectors, vendor=vendor, ssid=ssid or None,
             channel=channel, rssi_dbm=rssi, frame_type=frame_type, remote_id=remote_id,

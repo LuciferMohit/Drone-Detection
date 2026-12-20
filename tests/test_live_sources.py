@@ -48,7 +48,7 @@ def test_hackrf_command_matches_spec():
     cmd = [c for c in cmd if c not in ("stdbuf", "-oL")]
     assert cmd == ["hackrf_sweep", "-f", "5725:5875", "-w", "500000", "-l", "32", "-g", "32",
                    "-a", "0", "-N", "60"]          # default rf.sweeps_per_band
-    assert cmd.count("-f") == 1  # never several ranges in one process
+    assert cmd.count("-f") == 1  # cycle mode: one range per process (combined mode: see below)
 
 
 def test_hackrf_passes_configured_sweeps_per_band():
@@ -347,3 +347,41 @@ os.execv(sys.executable, [sys.executable, {os.path.join(os.path.dirname(os.path.
     src.stop()
     assert src.stalls == 1                       # the hung process was killed once...
     assert len(got) >= 4 and time.time() - t0 < 20   # ...and sweeping resumed by itself
+
+
+# --------------------------------------------------------------------------- #
+# Combined sweep mode (rf.sweep_mode: combined)
+# --------------------------------------------------------------------------- #
+def test_combined_command_has_every_band_and_never_stops():
+    cmd = [c for c in HackRFLive(BANDS, sweep_mode="combined").command() if c not in ("stdbuf", "-oL")]
+    assert cmd[:5] == ["hackrf_sweep", "-f", "2400:2485", "-f", "5725:5875"]
+    assert "-N" not in cmd                          # one process, sweeps until stopped
+    with pytest.raises(ValueError, match="sweep_mode"):
+        HackRFLive(BANDS, sweep_mode="parallel")
+
+
+def test_combined_mode_routes_every_band_from_one_process(fake_hackrf):
+    src = HackRFLive(BANDS, binary=FAKE, sweep_mode="combined", retry_s=0.2)
+    src.command = (lambda orig: (lambda band=None: [sys.executable] + [c for c in orig(band) if c not in ("stdbuf", "-oL")]))(src.command)
+    seen: dict[str, int] = {}
+    t0 = time.monotonic()
+    for frame in src.frames():
+        seen[frame.band.name] = seen.get(frame.band.name, 0) + 1
+        assert frame.powers_dbm.size == frame.band.num_bins
+        if min(seen.get("2.4", 0), seen.get("5.8", 0)) >= 20 or time.monotonic() - t0 > 10:
+            break
+    src.stop()
+    assert seen.get("2.4", 0) >= 20 and seen.get("5.8", 0) >= 20, seen
+    # bands alternate sweep by sweep instead of 60-sweep dwells
+    assert abs(seen["2.4"] - seen["5.8"]) <= 2
+    assert src.bursts == 0                          # never restarted
+
+
+def test_combined_revisit_estimate_is_one_sweep():
+    import main
+    cfg = main.load_config(os.path.join(HERE, "..", "config", "settings.yaml"))
+    for ov in ("site.yaml", "combined.yaml"):
+        cfg = main.deep_merge(cfg, main.load_config(os.path.join(HERE, "..", "config", ov)))
+    assert main.hackrf_kwargs(cfg)["sweep_mode"] == "combined"
+    assert main.estimated_band_revisit_s(cfg) < 0.2
+    assert cfg["rf"]["fhss"]["window_s"] == 3.0

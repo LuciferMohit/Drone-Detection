@@ -10,6 +10,12 @@ rf:
   # 60) loses less air time; the trade-off is a longer gap before the other band is
   # seen again.  Must be >= 1.
   sweeps_per_band: 60
+  # cycle    = one hackrf_sweep per band in turn (above); each band is blind while
+  #            the others are swept, plus ~0.7 s per switch.
+  # combined = ONE hackrf_sweep over every band, never restarted: no blind time,
+  #            every band in every sweep (~50-60 ms).  sweeps_per_band is unused.
+  #            Stack config/combined.yaml to try it (it also lengthens fhss.window_s).
+  sweep_mode: cycle
 
   # Raw flight recorder: copies hackrf_sweep output to recordings/raw_sweep_*.csv.gz
   # for offline replay (scripts/replay_sweep.py).  Also: --record-raw DIR.
@@ -58,6 +64,12 @@ rf:
   carrier:
     window_sweeps: 32
     threshold_db: 1.25
+    # Confirm: report a carrier only if another one within +-confirm_mhz was seen
+    # confirm_gap_s..confirm_window_s earlier (0 = off).  Field test 20 Dec 2026:
+    # removed every false carrier blip (2-3 sweeps each) at 97 % video coverage.
+    confirm_gap_s: 1.0
+    confirm_window_s: 15.0
+    confirm_mhz: 5.0
 
   fhss:
     threshold_db: 12.0          # spike must exceed p90 + this
@@ -90,7 +102,7 @@ rf:
     window_s: 10.0
     min_sweeps: 60              # judge only a well-filled window: >= 60 sweeps ...
     min_span_frac: 0.5          # ... spanning >= 5 s (one band visit is ~1-4 s)
-    min_duty: 0.2
+    min_duty: 0.15              # 20 Dec replay: no-drone max 0.03; 5.2 GHz link found in 9-22 s (was 15-50 s)
     min_share: 0.5              # most bursts must fall in that one window (not a hopper)
     carrier_guard_mhz: 12.0     # next to an analog FPV carrier = the same drone, not a 2nd link
     carrier_guard_s: 15.0

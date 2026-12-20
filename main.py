@@ -66,6 +66,7 @@ def hackrf_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:
     legacy = hk.pop("sweeps_per_burst", None)
     n = cfg["rf"].get("sweeps_per_band")
     hk["sweeps_per_band"] = int(n if n is not None else legacy if legacy is not None else DEFAULT_SWEEPS_PER_BAND)
+    hk["sweep_mode"] = str(cfg["rf"].get("sweep_mode", "cycle"))
     return hk
 
 
@@ -85,22 +86,24 @@ def build_recorder(cfg: dict[str, Any]):
                             gzip_output=bool(rf.get("record_raw_gzip", True)))
 
 
-def estimated_band_revisit_s(cfg: dict[str, Any], step_s: float = 0.003, reopen_s: float = 0.5) -> float:
+def estimated_band_revisit_s(cfg: dict[str, Any], step_s: float = 0.003, reopen_s: float = 0.7) -> float:
     """Conservative time before the HackRF comes back to a band (worst band).
 
     While one band waits, the HackRF dwells ``rf.sweeps_per_band`` sweeps on every
     OTHER band; one sweep costs one ``hackrf_sweep`` 20 MHz tuning step per 20 MHz of
     span (~2.75 ms per step measured with a real HackRF One; ``step_s`` = 3 ms for
-    margin), plus a USB re-open per band switch.  The live value is measured by
+    margin), plus a USB re-open per band switch (0.68 s measured on the Pi, 20 Dec 2026).  The live value is measured by
     core/health.py (``band_revisit_s``) and shown/warned on the dashboard.
     """
     import math
     bands = [b for b in cfg["rf"]["bands"] if b.get("enabled", True)]
+    steps = {str(b["name"]): max(1, math.ceil((float(b["stop_mhz"]) - float(b["start_mhz"])) / 20.0))
+             for b in bands}
+    if hackrf_kwargs(cfg)["sweep_mode"] == "combined":
+        return round(sum(steps.values()) * step_s, 3)        # every band in every sweep
     if len(bands) < 2:
         return 0.0
     n = hackrf_kwargs(cfg)["sweeps_per_band"]
-    steps = {str(b["name"]): max(1, math.ceil((float(b["stop_mhz"]) - float(b["start_mhz"])) / 20.0))
-             for b in bands}
     worst = 0.0
     for name in steps:
         wait = sum(n * k * step_s + reopen_s for other, k in steps.items() if other != name) + reopen_s
@@ -550,6 +553,8 @@ class App:
                 warnings.append(wrec["error"])
         health = self.health()
         warnings += health["warnings"]
+        if self.rf_enabled:
+            warnings += self.engine.rf.calibration_warnings()
         if self.whitelist is not None:
             from core.whitelist import Whitelist
             if self.whitelist.load_error:
@@ -636,8 +641,9 @@ def main() -> int:
     app = App(cfg)
     if cfg["rf"].get("enabled", True):
         est = estimated_band_revisit_s(cfg)
-        if app.engine.rf_hold_s <= est:
-            print(f"\033[1;33m[warning]\033[0m engine.rf_hold_s {app.engine.rf_hold_s:.1f} s is not longer than the "
+        # +2 s: after the HackRF returns, a detector needs a moment to see the signal again.
+        if est > 0 and app.engine.rf_hold_s <= est + 2.0:
+            print(f"\033[1;33m[warning]\033[0m engine.rf_hold_s {app.engine.rf_hold_s:.1f} s is not at least 2 s longer than the "
                   f"estimated band revisit time {est:.1f} s (rf.sweeps_per_band "
                   f"{hackrf_kwargs(cfg)['sweeps_per_band']}): RF detections may flicker", flush=True)
     dash = None

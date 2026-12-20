@@ -268,9 +268,21 @@ class BandClassifier:
         self.freqs = band.bin_centers_mhz()
         self.carrier_reference = None
         self.carrier = None
+        # Carrier confirm: one carrier detection is passed on only if another one within
+        # +-confirm_mhz was seen between confirm_gap_s and confirm_window_s earlier.  A
+        # real video transmitter is seen again and again; the false blips of the 20 Dec
+        # field test were 2-3 consecutive sweeps and never came back.  0 = off.
+        self._carrier_hist: deque[tuple[float, float]] = deque()
+        self.carrier_confirm_gap_s = 0.0
+        self.carrier_confirm_window_s = 0.0
+        self.carrier_confirm_mhz = 5.0
         if carrier and band.vtx and band.name == "5.8" and abs(band.bin_width_mhz - 0.5) < 1e-6:
             self.carrier = CarrierFeatures(int(carrier["window_sweeps"]))
             self.carrier_threshold = float(carrier["threshold_db"])
+            self.carrier_confirm_gap_s = float(carrier.get("confirm_gap_s", 0.0) or 0.0)
+            self.carrier_confirm_window_s = float(carrier.get("confirm_window_s", 0.0) or 0.0)
+            self.carrier_confirm_mhz = float(carrier.get("confirm_mhz", 5.0) or 5.0)
+        self.calibration_warning: Optional[str] = None
         self.frames_seen = 0
         # Last sweeps, for the dashboard spectrum view only (never used for detection).
         self._recent: deque[np.ndarray] = deque(maxlen=20)
@@ -290,7 +302,8 @@ class BandClassifier:
         self._recent.append(p)
         self.last_ts = frame.timestamp
         if not self.baseline.calibrated:
-            self.baseline.feed_calibration(frame)
+            if self.baseline.feed_calibration(frame) and self.carrier is not None:
+                self.calibration_warning = self._check_calibration()
             return []
 
         excess = p - self.baseline.p90
@@ -320,7 +333,7 @@ class BandClassifier:
                 for start, stop in find_runs(scores >= self.carrier_threshold):
                     k = start + int(np.argmax(scores[start:stop]))
                     near = p[k - 1:k + 2]
-                    if np.any(np.isfinite(near)):
+                    if np.any(np.isfinite(near)) and self._carrier_confirmed(frame.timestamp, float(self.freqs[k])):
                         out.append(RFDetection(
                             kind="CARRIER", band=self.band.name, center_mhz=float(self.freqs[k]),
                             bandwidth_mhz=(stop - start) * self.band.bin_width_mhz,
@@ -337,6 +350,38 @@ class BandClassifier:
                 out.append(det)
         self.baseline.update_ema(p, fhss_mask | vtx_mask | burst_mask)
         return out
+
+    def _carrier_confirmed(self, now: float, mhz: float) -> bool:
+        """Record a raw carrier hit; True if an earlier hit nearby confirms it."""
+        gap, win = self.carrier_confirm_gap_s, self.carrier_confirm_window_s
+        hist = self._carrier_hist
+        if win <= 0:
+            return True
+        while hist and hist[0][0] < now - win:
+            hist.popleft()
+        ok = any(t <= now - gap and abs(f - mhz) <= self.carrier_confirm_mhz for t, f in hist)
+        hist.append((now, mhz))
+        return ok
+
+    def _check_calibration(self, min_db: float = 15.0, max_width_mhz: float = 15.0) -> Optional[str]:
+        """Warn when a strong narrow signal was on during calibration (e.g. FPV video
+        already transmitting at start-up).  It became part of the learned floor, so the
+        carrier detector cannot see it until the baseline is re-learned without it."""
+        med = self.baseline.median
+        if med is None or not np.any(np.isfinite(med)):
+            return None
+        floor = float(np.nanmedian(med))
+        hot = med - floor > min_db
+        found = []
+        for s, e in find_runs(hot, gap=2):
+            if (e - s) * self.band.bin_width_mhz <= max_width_mhz:
+                k = s + int(np.nanargmax(med[s:e]))
+                found.append(f"{self.freqs[k]:.0f} MHz (+{med[k] - floor:.0f} dB)")
+        if not found:
+            return None
+        return (f"{self.band.name} GHz: strong signal during calibration at {', '.join(found[:3])} - "
+                "it is now part of the background and will NOT be detected. "
+                "Switch it off and press RECALIBRATE")
 
     def _burst(self, frame: SweepFrame, p: np.ndarray, mask: np.ndarray) -> Optional[RFDetection]:
         bp = self.bp
@@ -615,6 +660,10 @@ class RFClassifier:
     def calibration_status(self, now: Optional[float] = None) -> dict[str, float]:
         now = self._last_ts if now is None else now
         return {name: round(bc.baseline.progress(now), 2) for name, bc in self._per_band.items()}
+
+    def calibration_warnings(self) -> list[str]:
+        with self._lock:
+            return [bc.calibration_warning for bc in self._per_band.values() if bc.calibration_warning]
 
     def spectrum(self) -> list[dict[str, Any]]:
         with self._lock:

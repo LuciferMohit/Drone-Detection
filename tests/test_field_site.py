@@ -77,7 +77,9 @@ def test_site_profile_keeps_wifi_makes_rf_red_and_records():
     assert cfg["rf"]["record_raw_enabled"] is True and cfg["rf"]["record_max_total_mb"] >= 4096
     eng = main.build_engine(cfg)
     eng.start()
-    for key, weak in (("RF:FHSS:2.4", False), ("RF:CARRIER:5.8:5840", False), ("RF:VTX:5.8:5800", False),
+    # 2.4 GHz hopper amber (Bluetooth / Wi-Fi at the site, 20 Dec 2026); 5.8 GHz hopper red
+    for key, weak in (("RF:FHSS:2.4", True), ("RF:FHSS:5.8", False), ("RF:CARRIER:5.8:5840", False),
+                      ("RF:VTX:5.8:5800", False), ("RF:BURST:5.8:5840", False),
                       ("WIFI:60:60:1f:00:00:01", False), ("WIFI:PROBE:da:a1:19:00:11:22", True)):
         assert key.startswith(eng.weak_key_prefixes) is weak, key
     # the home profile is untouched: hoppers stay amber

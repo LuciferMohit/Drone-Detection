@@ -4,4 +4,5 @@ __pycache__/
 .pytest_cache/
 logs/
 recordings/
+hunt/
 datasets_cache/

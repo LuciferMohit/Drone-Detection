@@ -38,4 +38,7 @@ rf:
     threshold_db: 3.0
 
 engine:
+  # Measured 5.1 GHz revisit: 7.2 s median, 9.0 s p99 (20 Dec) - an 8 s hold let
+  # detections lapse about once in 150 cycles.
+  rf_hold_s: 10.0
   weak_key_prefixes: ["WIFI:PROBE:", "RF:VTX:5.1:"]

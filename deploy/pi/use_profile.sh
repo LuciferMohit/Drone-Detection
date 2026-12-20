@@ -4,6 +4,7 @@
 #     sudo bash deploy/pi/use_profile.sh site     # field site: hoppers + analog FPV = RED, recording on
 #     sudo bash deploy/pi/use_profile.sh site5g   # test: HackRF on 5.1 + 5.8 GHz only, Wi-Fi adapter on 2.4
 #     sudo bash deploy/pi/use_profile.sh home     # normal: hoppers = amber, recording off
+#     sudo bash deploy/pi/use_profile.sh site combined   # any profile + one never-stopping sweep over all its bands
 #     bash deploy/pi/use_profile.sh               # show which profile is active
 #
 # It only writes (or removes) one systemd drop-in,
@@ -18,7 +19,9 @@ DROPIN=$DROPIN_DIR/20-profile.conf
 if [[ $# -eq 0 ]]; then
   if [[ ! -f $DROPIN ]]; then echo "active profile: home"
   elif grep -q site5g.yaml "$DROPIN"; then echo "active profile: site5g"
-  else echo "active profile: site"; fi
+  elif grep -q site.yaml "$DROPIN"; then echo "active profile: site"
+  else echo "active profile: home"; fi
+  [[ -f $DROPIN ]] && grep -q combined.yaml "$DROPIN" && echo "sweep mode: combined"
   systemctl is-active drone-detector || true
   exit 0
 fi
@@ -27,23 +30,32 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+EXTRA=""
+case "${2:-}" in
+  "") ;;
+  combined) EXTRA=" --overlay config/combined.yaml" ;;
+  *) echo "usage: sudo bash $0 site|site5g|home [combined]" >&2; exit 2 ;;
+esac
+
 case "$1" in
-  site|site5g)
-    PROFILE_YAML=config/$1.yaml
-    [[ -f $APP_DIR/$PROFILE_YAML ]] || { echo "missing $APP_DIR/$PROFILE_YAML" >&2; exit 1; }
-    mkdir -p "$DROPIN_DIR"
-    cat > "$DROPIN" <<CONF
-# drone-detector: field-site profile $1 (written by deploy/pi/use_profile.sh)
+  site|site5g|home)
+    if [[ $1 == home && -z $EXTRA ]]; then
+      rm -f "$DROPIN"
+    else
+      OVERLAYS=" --overlay config/pi.yaml"
+      [[ $1 != home ]] && OVERLAYS+=" --overlay config/$1.yaml"
+      [[ $1 == home || -f $APP_DIR/config/$1.yaml ]] || { echo "missing $APP_DIR/config/$1.yaml" >&2; exit 1; }
+      mkdir -p "$DROPIN_DIR"
+      cat > "$DROPIN" <<CONF
+# drone-detector: profile $1${2:+ ($2 sweep)} (written by deploy/pi/use_profile.sh)
 [Service]
 ExecStart=
-ExecStart=$APP_DIR/.venv/bin/python -u main.py --overlay config/pi.yaml --overlay $PROFILE_YAML
+ExecStart=$APP_DIR/.venv/bin/python -u main.py$OVERLAYS$EXTRA
 CONF
-    ;;
-  home)
-    rm -f "$DROPIN"
+    fi
     ;;
   *)
-    echo "usage: sudo bash $0 site|site5g|home" >&2
+    echo "usage: sudo bash $0 site|site5g|home [combined]" >&2
     exit 2
     ;;
 esac
@@ -51,6 +63,6 @@ esac
 systemctl daemon-reload
 systemctl restart drone-detector
 sleep 3
-echo "profile: $1"
+echo "profile: $1${2:+ + $2 sweep}"
 systemctl is-active drone-detector
 journalctl -u drone-detector -n 8 --no-pager || true

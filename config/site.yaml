@@ -6,7 +6,7 @@
 #   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site.yaml
 # or switch the service:   sudo bash deploy/pi/use_profile.sh site     (back: ... home)
 #
-# RED + buzzer for:  frequency hoppers (ELRS / Crossfire / DJI control links),
+# RED + buzzer for:  5.8 GHz frequency hoppers (2.4 GHz hoppers are AMBER, see engine),
 #                    a persistent narrow 5.8 GHz carrier (analog FPV video),
 #                    wideband 5.8 GHz video, drone Wi-Fi names / vendor MACs, Remote ID.
 # AMBER only:        a phone asking for a drone network name (the drone may be absent).
@@ -29,6 +29,10 @@ rf:
     threshold_db: 11.0
   vtx:
     threshold_db: 3.0
+  carrier:
+    window_sweeps: 20           # 20 Dec replay: video coverage 93.5 % -> 97 %
 
 engine:
-  weak_key_prefixes: ["WIFI:PROBE:"]
+  # The 2.4 GHz hopper is AMBER: at this site Bluetooth / Wi-Fi made it red 38.7 % of
+  # the no-drone time on 20 Dec.  A 5.8 GHz hopper stays red.
+  weak_key_prefixes: ["RF:FHSS:2.4", "WIFI:PROBE:"]

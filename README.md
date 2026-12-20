@@ -65,6 +65,26 @@ runs RF only, enables GPIO and dwells 80 sweeps per band:
 ```
 Only use it where no Bluetooth or other 2.4 GHz gadget is in range — those will also go red.
 
+### Field-site profiles, combined sweep and the hunt tool
+```bash
+sudo bash deploy/pi/use_profile.sh site            # 2.4 + 5.8 GHz, recording on (2.4 GHz hopper = amber)
+sudo bash deploy/pi/use_profile.sh site5g          # 5.1 + 5.8 GHz, Wi-Fi adapter on 2.4 GHz
+sudo bash deploy/pi/use_profile.sh site combined   # same bands, ONE never-stopping hackrf_sweep (no blind time)
+sudo bash deploy/pi/use_profile.sh home
+```
+`combined` (`config/combined.yaml`, `rf.sweep_mode: combined`) puts every band in every sweep instead
+of dwelling on one band at a time; it is new and not yet field-tested.
+
+To find where an unknown drone transmits (the HackRF is used by this script alone):
+```bash
+sudo systemctl stop drone-detector
+.venv/bin/python scripts/hunt.py --plan sanjay     # or --plan wide (800-6000 MHz), --ranges 2400:2500,...
+```
+It records the background with the drone OFF, searches segment by segment with the drone ON,
+locks onto the first frequency range that changes, measures it (and checks it is not a receiver
+image by shifting the tuning grid), then asks for the drone OFF again to confirm.
+Results go to `hunt/<date-time>/report.md`.
+
 ### Dashboard controls, access token and health bar
 Buttons: START / STOP, **RECALIBRATE (8s)** (re-learn the RF noise floor after moving the antenna),
 **MUTE / UNMUTE BUZZER**, **START / STOP RECORDING** (raw sweeps, see below). A health bar shows HackRF

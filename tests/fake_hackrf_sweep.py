@@ -9,6 +9,8 @@ Environment knobs:
     FAKE_HACKRF_FAIL=busy       mimic a HackRF held by another program
     FAKE_HACKRF_FLOOR=-72       noise floor in (uncalibrated) dB, like a real HackRF
     FAKE_HACKRF_RATE=40         sweeps per second
+    FAKE_HACKRF_TONE=2466:0.3:-40   a bursty transmitter: centre MHz, share of sweeps
+                                    it is caught in, level dB (several: separate with ;)
 """
 
 import argparse
@@ -25,7 +27,7 @@ STEP = 20_000_000
 
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("-f", required=True)
+    ap.add_argument("-f", required=True, action="append")   # real hackrf_sweep: up to 10 ranges
     ap.add_argument("-w", type=int, default=1_000_000)
     ap.add_argument("-N", type=int, default=0)
     ap.add_argument("-l", type=int, default=16)
@@ -43,22 +45,35 @@ def main() -> int:
         print("hackrf_open() failed: Resource busy (-1000)", file=sys.stderr)
         return 1
 
-    lo, hi = (int(x) for x in a.f.split(":"))
-    steps = max(1, math.ceil((hi - lo) / 20))  # real hackrf_sweep rounds the top edge up
+    ranges = []
+    for spec in a.f:
+        lo, hi = (int(x) for x in spec.split(":"))
+        ranges.append((lo, max(1, math.ceil((hi - lo) / 20))))  # real hackrf_sweep rounds the top edge up
+    lo, steps = ranges[0]
     floor = float(os.environ.get("FAKE_HACKRF_FLOOR", "-72")) - (0 if not a.a else 8)
     rate = float(os.environ.get("FAKE_HACKRF_RATE", "40"))
     bins = SEG // a.w
+    tones = []
+    for spec in filter(None, os.environ.get("FAKE_HACKRF_TONE", "").split(";")):
+        c, duty, lvl = (float(x) for x in spec.split(":"))
+        tones.append((c, duty, lvl))
     print(f"call hackrf_sample_rate_set(20.000 MHz)\nSweeping from {lo} MHz to {lo + steps * 20} MHz",
           file=sys.stderr, flush=True)
     n = 0
     while a.N == 0 or n < a.N:
         now = datetime.now()
         d, t = now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S.%f")
-        for s in range(steps):
-            base = lo * 1_000_000 + s * STEP
+        lit = [(c, lvl) for c, duty, lvl in tones if random.random() < duty]
+        for s, (lo_r, step_r) in ((s, r) for r in ranges for s in range(r[1])):
+            base = lo_r * 1_000_000 + s * STEP
             for off in (0, 2, 1, 3):
                 f0 = base + off * SEG
-                vals = ", ".join(f"{random.gauss(floor, 2.5):.2f}" for _ in range(bins))
+                row = [random.gauss(floor, 2.5) for _ in range(bins)]
+                for c, lvl in lit:
+                    for i in range(bins):
+                        if abs(f0 / 1e6 + (i + 0.5) * a.w / 1e6 - c) <= 1.0:
+                            row[i] = lvl + random.gauss(0, 1.0)
+                vals = ", ".join(f"{v:.2f}" for v in row)
                 print(f"{d}, {t}, {f0}, {f0 + SEG}, {a.w:.2f}, 20, {vals}")
         sys.stdout.flush()
         n += 1

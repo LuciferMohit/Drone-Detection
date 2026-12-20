@@ -1,8 +1,18 @@
-"""Live HackRF One source: runs ``hackrf_sweep`` as a subprocess, one band at a time.
+"""Live HackRF One source: runs ``hackrf_sweep`` as a subprocess.
 
-Band time-slicing (per spec): never pass several ``-f`` ranges to one process.
-Instead run ``hackrf_sweep -f <band> -N <sweeps_per_band>`` for each enabled
-band in turn, forever.  Raw IQ never enters Python - only the CSV power bins.
+Two sweep modes (``rf.sweep_mode``):
+
+* ``cycle`` (default, the original design): ``hackrf_sweep -f <band> -N
+  <sweeps_per_band>`` for each enabled band in turn, forever.  Every band switch
+  closes and re-opens the HackRF (~0.7 s dead time) and a band is only watched
+  while it is the current one (2.4 GHz ~16 % of the time on 20 Dec 2026).
+* ``combined``: ONE ``hackrf_sweep`` with a ``-f`` per band (hackrf_sweep accepts up
+  to 10 ranges) that never stops.  Every band is visited in every sweep (~50-60 ms
+  for 2.4 + 5.1 + 5.8 GHz), with no re-open gaps; each output line is routed to
+  its band by frequency.  Fewer sweeps per second land on each band than during a
+  cycle-mode dwell, but none of the time is blind.
+
+Raw IQ never enters Python - only the CSV power bins.
 
 ``sweeps_per_band`` (config ``rf.sweeps_per_band``, default 60) sets how long the
 HackRF dwells on a band: every band switch closes and re-opens the USB device,
@@ -41,6 +51,19 @@ class HackRFNotInstalled(RuntimeError):
 
 
 DEFAULT_SWEEPS_PER_BAND = 60
+SWEEP_MODES = ("cycle", "combined")
+TUNE_STEP_MHZ = 20.0
+
+
+def band_for_hz(bands: list[BandConfig], hz_low: float) -> Optional[BandConfig]:
+    """The band a ``hackrf_sweep`` line belongs to (it rounds each range's top edge
+    up to a whole 20 MHz tuning step)."""
+    mhz = hz_low / 1e6
+    for b in bands:
+        top = b.start_mhz + math.ceil((b.stop_mhz - b.start_mhz) / TUNE_STEP_MHZ) * TUNE_STEP_MHZ
+        if math.floor(b.start_mhz) <= mhz < top:
+            return b
+    return None
 
 
 class HackRFLive(RFSource):
@@ -51,8 +74,9 @@ class HackRFLive(RFSource):
                  amp: int = 0, sweeps_per_band: int = DEFAULT_SWEEPS_PER_BAND,
                  serial: Optional[str] = None, bias_tee: bool = False, retry_s: float = 2.0,
                  extra_args: Optional[list[str]] = None, sweeps_per_burst: Optional[int] = None,
-                 stall_s: float = 6.0, **_ignored):
+                 stall_s: float = 6.0, sweep_mode: str = "cycle", **_ignored):
         super().__init__()
+        self.sweep_mode = str(sweep_mode or "cycle").lower()
         self.bands = bands
         self.binary = binary
         self.bin_width_hz = int(bin_width_hz)
@@ -88,6 +112,10 @@ class HackRFLive(RFSource):
             raise ValueError(f"hackrf lna_gain must be 0-40 in steps of 8 (got {self.lna_gain})")
         if self.vga_gain not in range(0, 63, 2):
             raise ValueError(f"hackrf vga_gain must be 0-62 in steps of 2 (got {self.vga_gain})")
+        if self.sweep_mode not in SWEEP_MODES:
+            raise ValueError(f"rf.sweep_mode must be one of {SWEEP_MODES} (got {self.sweep_mode!r})")
+        if self.sweep_mode == "combined" and not 1 <= len(self.bands) <= 10:
+            raise ValueError("rf.sweep_mode combined needs 1-10 enabled bands (hackrf_sweep limit)")
         if self.sweeps_per_band < 1:
             # -N 0 means "sweep forever" to hackrf_sweep: the other bands would never be scanned.
             raise ValueError(f"rf.sweeps_per_band must be >= 1 (got {self.sweeps_per_band})")
@@ -99,12 +127,21 @@ class HackRFLive(RFSource):
                 f"'{self.binary}' not found. Install it with:  sudo pacman -S hackrf")
         return path
 
-    def command(self, band: BandConfig) -> list[str]:
-        lo = int(math.floor(band.start_mhz))
-        hi = int(math.ceil(band.stop_mhz))
-        cmd = [self.binary, "-f", f"{lo}:{hi}", "-w", str(self.bin_width_hz),
-               "-l", str(self.lna_gain), "-g", str(self.vga_gain), "-a", str(self.amp),
-               "-N", str(self.sweeps_per_band)]
+    @staticmethod
+    def _range(band: BandConfig) -> list[str]:
+        return ["-f", f"{int(math.floor(band.start_mhz))}:{int(math.ceil(band.stop_mhz))}"]
+
+    def command(self, band: Optional[BandConfig] = None) -> list[str]:
+        """Cycle mode: one band, ``-N sweeps_per_band``.  ``band=None`` (combined
+        mode): every band's range in one process, no ``-N`` (sweep until stopped)."""
+        if band is None:
+            cmd = [self.binary] + [a for b in self.bands for a in self._range(b)]
+        else:
+            cmd = [self.binary] + self._range(band)
+        cmd += ["-w", str(self.bin_width_hz), "-l", str(self.lna_gain), "-g", str(self.vga_gain),
+                "-a", str(self.amp)]
+        if band is not None:
+            cmd += ["-N", str(self.sweeps_per_band)]
         if self.serial:
             cmd += ["-d", str(self.serial)]
         if self.bias_tee:
@@ -122,9 +159,24 @@ class HackRFLive(RFSource):
             if line:
                 self._stderr.append(line)
 
-    def _run_burst(self, band: BandConfig) -> Iterator[SweepFrame]:
-        parser = self._parsers[band.name]
-        parser.flush()  # discard any partial sweep from an earlier burst
+    def _run_burst(self, band: Optional[BandConfig]) -> Iterator[SweepFrame]:
+        """Run one ``hackrf_sweep`` process: one band (cycle mode) or, with
+        ``band=None``, all bands until stopped (combined mode)."""
+        if band is not None:
+            single = self._parsers[band.name]
+            single.flush()  # discard any partial sweep from an earlier burst
+            route = lambda line: single  # noqa: E731
+        else:
+            for ps in self._parsers.values():
+                ps.flush()
+
+            def route(line: str) -> Optional[SweepParser]:
+                parts = line.split(",", 3)
+                try:
+                    b = band_for_hz(self.bands, float(parts[2]))
+                except (IndexError, ValueError):
+                    return None
+                return self._parsers[b.name] if b is not None else None
         with self._proc_lock:
             if self.stopped:
                 return
@@ -148,15 +200,19 @@ class HackRFLive(RFSource):
                 rec = self.recorder
                 if rec is not None:
                     rec.write_line(line)
+                parser = route(line)
+                if parser is None:
+                    continue
                 frame = parser.feed(line)
                 if frame is not None:
                     produced += 1
                     yield frame
             if not self.stopped:
-                frame = parser.flush()
-                if frame is not None:
-                    produced += 1
-                    yield frame
+                for parser in ([single] if band is not None else list(self._parsers.values())):
+                    frame = parser.flush()
+                    if frame is not None:
+                        produced += 1
+                        yield frame
         finally:
             self._terminate(proc)
             t_err.join(timeout=1)
@@ -193,13 +249,14 @@ class HackRFLive(RFSource):
             self._watchdog = threading.Thread(target=self._watch, name="hackrf-watchdog", daemon=True)
             self._watchdog.start()
         reported = None
+        plan: list[Optional[BandConfig]] = [None] if self.sweep_mode == "combined" else list(self.bands)
         while not self.stopped:
-            for band in self.bands:
+            for band in plan:
                 if self.stopped:
                     return
                 try:
                     for frame in self._run_burst(band):
-                        self.frames_out[band.name] += 1
+                        self.frames_out[frame.band.name] += 1
                         yield frame
                     self.bursts += 1
                     if self.last_error:
@@ -232,5 +289,5 @@ class HackRFLive(RFSource):
                 self._terminate(self._proc)
 
     def status(self) -> dict:
-        return {"source": self.name, "bursts": self.bursts, "frames": dict(self.frames_out),
+        return {"source": self.name, "mode": self.sweep_mode, "bursts": self.bursts, "frames": dict(self.frames_out),
                 "error": self.last_error, "stalls": self.stalls, "amp": self.amp, "lna": self.lna_gain, "vga": self.vga_gain}
