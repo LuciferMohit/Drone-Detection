@@ -26,7 +26,8 @@ rf:
     # 5645-5945 MHz covers every common 5.8 GHz FPV video channel: Band E (E4 5645 ...
     # E8 5945), Raceband R1-R8 (5658-5917), A/B/F.  A 5725-5875 window misses R1/R2/R7/R8.
     # 300 MHz = 15 hackrf_sweep tuning steps per sweep (2.4 GHz: 5).
-    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true }
+    # burst: digital drone links (SIYI/Skydroid/Herelink, DJI) - see rf.burst below.
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true }
     # TBS Crossfire / 900 MHz ExpressLRS.  Off by default: needs a 900 MHz-capable
     # antenna, and in India the GSM-900 uplink (890-915 MHz) is a frequency-hopping
     # phone signal that can look like a drone control link - keep stop_mhz <= 890
@@ -74,6 +75,25 @@ rf:
     # capture slice.  Pieces of a ragged Wi-Fi burst do not; a lone hop does.  0 = off.
     min_isolation_db: 12.0
     isolation_window_mhz: 5.0
+
+  # Bursty digital link (e.g. the "Sanjay" quad's 10 MHz dual-band link, DJI O3/O4):
+  # short OFDM bursts on ONE channel that hackrf_sweep only catches in slices, so the
+  # VTX and carrier detectors miss them.  Raised when strong bursts land in the same
+  # ~15 MHz window in >= min_duty of the band's sweeps over window_s.  Enabled per
+  # band with `burst: true`.  Field test 20 Dec 2026: link 20-62 % of sweeps, every
+  # other 10 s window of the evening <= 18 %.  Not enabled on 2.4 GHz: Bluetooth and
+  # Wi-Fi fill that band with strong bursts (not yet validated there).
+  burst:
+    threshold_db: 20.0          # burst bin above the calibrated median
+    slot_mhz: 5.0
+    cluster_slots: 3            # 3 x 5 MHz window
+    window_s: 10.0
+    min_sweeps: 60              # judge only a well-filled window: >= 60 sweeps ...
+    min_span_frac: 0.5          # ... spanning >= 5 s (one band visit is ~1-4 s)
+    min_duty: 0.2
+    min_share: 0.5              # most bursts must fall in that one window (not a hopper)
+    carrier_guard_mhz: 12.0     # next to an analog FPV carrier = the same drone, not a 2nd link
+    carrier_guard_s: 15.0
 
   vtx:
     threshold_db: 4.0           # on the 5-bin moving average of excess over p90
@@ -124,7 +144,7 @@ engine:
   # Set to [] to make FHSS alone trigger the red alarm again.
   # "WIFI:PROBE:" = a phone asking for a drone network it once joined (the drone
   # itself may be absent); drone beacons, vendor MACs and Remote ID stay strong.
-  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:", "WIFI:PROBE:"]
+  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:", "RF:BURST:", "WIFI:PROBE:"]
 
 alerts:
   sound: true

@@ -18,6 +18,8 @@
 #  - sweeps_per_band 120: with only two 5 GHz bands, a longer dwell spends more of
 #    the time on 5.8 GHz (~60% instead of 48%) and every revisit stays well
 #    inside rf_hold_s.
+#  - Digital links (RF:BURST, e.g. the Sanjay quad seen at ~5225 MHz on 20 Dec) are
+#    RED on both bands.
 #  - 5.1 GHz wideband detections are AMBER: never tested on a real DJI link, and
 #    5 GHz Wi-Fi channels 36-48 share this range.  Keep the hotspot on 2.4 GHz.
 
@@ -26,8 +28,8 @@ rf:
   record_max_total_mb: 8192
   sweeps_per_band: 120
   bands:                        # replaces the whole list (lists are not merged)
-    - { name: "5.1", start_mhz: 5150, stop_mhz: 5250, fhss: false, vtx: true }
-    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true }
+    - { name: "5.1", start_mhz: 5150, stop_mhz: 5250, fhss: false, vtx: true, burst: true }
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true }
   carrier:
     window_sweeps: 20
   fhss:

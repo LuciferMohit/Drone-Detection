@@ -24,6 +24,7 @@ class BandConfig:
     bin_width_hz: float = 500_000.0
     fhss: bool = True         # run the FHSS control-link detector on this band
     vtx: bool = False         # run the wideband VTX / downlink detector on this band
+    burst: bool = False       # run the bursty digital-link detector on this band
 
     @property
     def bin_width_mhz(self) -> float:

@@ -100,6 +100,28 @@ class VTXParams:
     match_tolerance_mhz: float = 6.0
 
 
+@dataclass
+class BurstParams:
+    """Bursty digital link (SIYI / Skydroid / Herelink style, DJI): a drone's
+    10-20 MHz OFDM link sends short bursts on ONE channel.  hackrf_sweep catches
+    only slices of them, so they never look like a steady block (VTX) or a
+    persistent carrier.  What gives them away is repetition: strong bursts land
+    in the same ~15 MHz window in a large share of sweeps.  Field test 20 Dec 2026
+    (5.2 GHz flights): link windows 20-62 % of sweeps, every other 10 s window of
+    the evening <= 18 %.
+    """
+    threshold_db: float = 20.0          # a burst bin must exceed the calibrated median by this
+    slot_mhz: float = 5.0               # bursts are binned into slots ...
+    cluster_slots: int = 3              # ... and scored over this many neighbouring slots (15 MHz)
+    window_s: float = 10.0
+    min_sweeps: int = 60                # sweeps of this band needed inside the window ...
+    min_span_frac: float = 0.5          # ... spread over at least this share of window_s
+    min_duty: float = 0.2               # share of window sweeps with a burst in the cluster
+    min_share: float = 0.5              # the cluster must hold this share of all burst sweeps (not a hopper)
+    carrier_guard_mhz: float = 12.0     # ignore clusters next to an analog carrier (same drone)
+    carrier_guard_s: float = 15.0
+
+
 def _params_from(cls, d: Optional[dict]):
     d = d or {}
     valid = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
@@ -233,10 +255,15 @@ class BandClassifier:
     """All RF detection state for a single band."""
 
     def __init__(self, band: BandConfig, baseline: BaselineParams, fhss: FHSSParams, vtx: VTXParams,
-                 carrier: Optional[dict] = None):
+                 carrier: Optional[dict] = None, burst: Optional[BurstParams] = None):
         self.band = band
         self.fp = fhss
         self.vp = vtx
+        self.bp = burst or BurstParams()
+        # Burst-link state: (timestamp, slots hit) per sweep, and recent carriers (t, MHz).
+        self._burst_hist: deque[tuple[float, frozenset]] = deque()
+        self._carrier_seen: deque[tuple[float, float]] = deque()
+        self._nslots = max(1, int(np.ceil((band.stop_mhz - band.start_mhz) / self.bp.slot_mhz)))
         self.baseline = Baseline(band, baseline)
         self.freqs = band.bin_centers_mhz()
         self.carrier_reference = None
@@ -300,8 +327,64 @@ class BandClassifier:
                             peak_dbm=float(np.nanmax(near)), timestamp=frame.timestamp,
                             details={"carrier_score_db": round(float(scores[k]), 2)},
                         ))
-        self.baseline.update_ema(p, fhss_mask | vtx_mask)
+                        self._carrier_seen.append((frame.timestamp, float(self.freqs[k])))
+        burst_mask = np.zeros_like(fhss_mask)
+        if self.band.burst:
+            with np.errstate(invalid="ignore"):
+                burst_mask = (p - self.baseline.median) > self.bp.threshold_db
+            det = self._burst(frame, p, burst_mask)
+            if det:
+                out.append(det)
+        self.baseline.update_ema(p, fhss_mask | vtx_mask | burst_mask)
         return out
+
+    def _burst(self, frame: SweepFrame, p: np.ndarray, mask: np.ndarray) -> Optional[RFDetection]:
+        bp = self.bp
+        now = frame.timestamp
+        slots = frozenset(int((self.freqs[i] - self.band.start_mhz) // bp.slot_mhz) for i in np.flatnonzero(mask))
+        hist = self._burst_hist
+        hist.append((now, slots))
+        while hist and hist[0][0] < now - bp.window_s:
+            hist.popleft()
+        while self._carrier_seen and self._carrier_seen[0][0] < now - bp.carrier_guard_s:
+            self._carrier_seen.popleft()
+        n = len(hist)
+        if n < bp.min_sweeps or hist[-1][0] - hist[0][0] < bp.min_span_frac * bp.window_s:
+            return None
+        any_hit = sum(1 for _, s in hist if s)
+        if any_hit == 0:
+            return None
+        half = bp.cluster_slots // 2
+        best_c, best_cnt = -1, 0
+        per_slot = np.zeros(self._nslots, dtype=int)
+        for _, s in hist:
+            for k in s:
+                if 0 <= k < self._nslots:
+                    per_slot[k] += 1
+        for c in np.argsort(per_slot)[::-1][:4]:          # try the busiest slots as cluster centres
+            if per_slot[c] == 0:
+                break
+            lo, hi = c - half, c + half
+            cnt = sum(1 for _, s in hist if any(lo <= k <= hi for k in s))
+            if cnt > best_cnt:
+                best_c, best_cnt = int(c), cnt
+        duty = best_cnt / n
+        if duty < bp.min_duty or best_cnt / any_hit < bp.min_share:
+            return None
+        lo_mhz = self.band.start_mhz + (best_c - half) * bp.slot_mhz
+        hi_mhz = self.band.start_mhz + (best_c + half + 1) * bp.slot_mhz
+        center = (lo_mhz + hi_mhz) / 2
+        if any(abs(f - center) <= bp.carrier_guard_mhz for _, f in self._carrier_seen):
+            return None
+        sel = (self.freqs >= lo_mhz) & (self.freqs < hi_mhz)
+        cur = p[sel]
+        peak = float(np.nanmax(cur)) if np.any(np.isfinite(cur)) else float("nan")
+        return RFDetection(
+            kind="BURST", band=self.band.name, center_mhz=center, bandwidth_mhz=hi_mhz - lo_mhz,
+            peak_dbm=peak, timestamp=now,
+            details={"duty_cycle": round(duty, 2), "span_mhz": [lo_mhz, hi_mhz],
+                     "share": round(best_cnt / any_hit, 2), "window_sweeps": n},
+        )
 
     def _smooth(self, excess: np.ndarray) -> np.ndarray:
         """Centred moving average of the excess; NaN bins count as 'no signal'."""
@@ -483,6 +566,7 @@ class RFClassifier:
         self.baseline_params = _params_from(BaselineParams, params.get("baseline"))
         self.fhss_params = _params_from(FHSSParams, params.get("fhss"))
         self.vtx_params = _params_from(VTXParams, params.get("vtx"))
+        self.burst_params = _params_from(BurstParams, params.get("burst"))
         self.bands = {b.name: b for b in bands}
         # Guards _per_band: the RF thread processes frames while the dashboard
         # thread may ask for a recalibration at any moment.
@@ -491,7 +575,8 @@ class RFClassifier:
         self.reset()
 
     def _new_band(self, b: BandConfig) -> BandClassifier:
-        return BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params, self.carrier_model)
+        return BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params, self.carrier_model,
+                              self.burst_params)
 
     def reset(self) -> None:
         with self._lock:

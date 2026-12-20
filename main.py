@@ -50,7 +50,8 @@ def deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 def build_bands(cfg: dict[str, Any]) -> list[BandConfig]:
     bw = float(cfg["rf"].get("hackrf", {}).get("bin_width_hz", 500_000))
     return [BandConfig(name=str(b["name"]), start_mhz=float(b["start_mhz"]), stop_mhz=float(b["stop_mhz"]),
-                       bin_width_hz=bw, fhss=bool(b.get("fhss", True)), vtx=bool(b.get("vtx", False)))
+                       bin_width_hz=bw, fhss=bool(b.get("fhss", True)), vtx=bool(b.get("vtx", False)),
+                       burst=bool(b.get("burst", False)))
             for b in cfg["rf"]["bands"] if b.get("enabled", True)]
 
 
@@ -111,7 +112,7 @@ def build_engine(cfg: dict[str, Any], bands: Optional[list[BandConfig]] = None) 
     eng = cfg.get("engine", {})
     return DetectorEngine(
         bands if bands is not None else build_bands(cfg),
-        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx", "carrier")},
+        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx", "carrier", "burst")},
         wifi_params=cfg["wifi"],
         rf_hold_s=float(eng.get("rf_hold_s", 8.0)),
         wifi_hold_s=float(eng.get("wifi_hold_s", 20.0)),
@@ -470,7 +471,8 @@ class App:
             return "amber" if key.startswith(weak) else "red"
         return {"profile": "site" if lvl("RF:FHSS:x") == "red" else "home",
                 "hopper": lvl("RF:FHSS:x"), "analog_carrier": lvl("RF:CARRIER:x"),
-                "wideband_video": lvl("RF:VTX:x"), "drone_wifi": lvl("WIFI:aa"),
+                "wideband_video": lvl("RF:VTX:x"), "digital_link": lvl("RF:BURST:x"),
+                "drone_wifi": lvl("WIFI:aa"),
                 "wifi_probe": lvl("WIFI:PROBE:aa")}
 
     # ---- friendly-drone whitelist (dashboard /api/whitelist) ----
