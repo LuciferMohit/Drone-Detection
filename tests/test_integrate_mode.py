@@ -175,3 +175,27 @@ def test_sparse_bursts_and_very_strong_links_alarm_in_both_receivers():
         # A drone right next to the unit: its skirts light the neighbouring spectrum; the block must stay narrow.
         r = sensitivity.run(mode, "dji24", 45.0, seconds=34.0)
         assert r["first_red_s"] is not None and "RF:LINK:2.4" in r["keys"], (mode, r)
+
+
+def test_watchdog_waits_for_a_slow_first_fft(tmp_path):
+    """hackrf_sweep plans its long FFT before printing anything (over 8 s on the Pi):
+    the watchdog must not kill it during that time, only after data has flowed."""
+    import threading
+    import time
+    slow = tmp_path / "slow_sweep.py"
+    slow.write_text("#!/usr/bin/env python3\nimport os, sys, time\ntime.sleep(2.5)\n"
+                    f"os.execv(sys.executable, [sys.executable, {FAKE!r}] + sys.argv[1:])\n")
+    slow.chmod(0o755)
+    bands = [BandConfig("2.4", 2400, 2485, fhss=True, vtx=False)]
+    assert HackRFLive(bands, binary=FAKE).start_grace_s == 0            # snapshot mode: unchanged
+    assert HackRFLive(bands, binary=FAKE, fft_bin_hz=2470).start_grace_s >= 120
+    src = HackRFLive(bands, binary=str(slow), sweep_mode="combined", fft_bin_hz=2470, stall_s=1.0)
+    got = []
+    t = threading.Thread(target=lambda: [got.append(f) for f in src.frames() if len(got) < 3 or src.stop()], daemon=True)
+    t.start()
+    deadline = time.monotonic() + 12
+    while len(got) < 3 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    src.stop()
+    t.join(timeout=5)
+    assert len(got) >= 3 and src.stalls == 0

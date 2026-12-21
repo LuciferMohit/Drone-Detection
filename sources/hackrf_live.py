@@ -83,7 +83,8 @@ class HackRFLive(RFSource):
                  serial: Optional[str] = None, bias_tee: bool = False, retry_s: float = 2.0,
                  extra_args: Optional[list[str]] = None, sweeps_per_burst: Optional[int] = None,
                  stall_s: float = 6.0, sweep_mode: str = "cycle",
-                 fft_bin_hz: Optional[float] = None, **_ignored):
+                 fft_bin_hz: Optional[float] = None, start_grace_s: Optional[float] = None,
+                 **_ignored):
         super().__init__()
         # Integrate mode: FFT bin width handed to hackrf_sweep (-w) instead of
         # bin_width_hz; the fine bins are folded onto the bin_width_hz grid here.
@@ -113,6 +114,14 @@ class HackRFLive(RFSource):
         self._stderr: deque[str] = deque(maxlen=30)
         self.last_error: Optional[str] = None
         self.stall_s = float(stall_s or 0)        # 0 = no watchdog
+        # hackrf_sweep plans its FFT (FFTW "measure") before it opens the HackRF and
+        # prints nothing meanwhile.  For the 8100-point FFT of integrate mode that takes
+        # 0.3 s on a laptop but can take minutes on a Raspberry Pi (no cycle counter),
+        # so the watchdog waits this long for the FIRST data of a newly started process.
+        self.start_grace_s = float(start_grace_s if start_grace_s is not None
+                                   else (300.0 if self.fft_bin_hz else 0.0))
+        self._got_data = False
+        self._started = time.monotonic()
         self.stalls = 0
         self._last_line = time.monotonic()
         self._stalled = False
@@ -203,8 +212,9 @@ class HackRFLive(RFSource):
                                           stderr=subprocess.PIPE, text=True, bufsize=1,
                                           start_new_session=True)
             proc = self._proc
-            self._last_line = time.monotonic()
+            self._last_line = self._started = time.monotonic()
             self._stalled = False
+            self._got_data = False
         t_err = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
         t_err.start()
         produced = 0
@@ -254,8 +264,9 @@ class HackRFLive(RFSource):
             self._proc = subprocess.Popen(self.command(band), stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
             proc = self._proc
-            self._last_line = time.monotonic()
+            self._last_line = self._started = time.monotonic()
             self._stalled = False
+            self._got_data = False
         err = io.TextIOWrapper(proc.stderr, errors="replace")
         t_err = threading.Thread(target=self._drain_stderr, args=(err,), daemon=True)
         t_err.start()
@@ -267,6 +278,11 @@ class HackRFLive(RFSource):
                 if not chunk:
                     break
                 self._last_line = time.monotonic()
+                if not self._got_data:
+                    self._got_data = True
+                    wait = self._last_line - self._started
+                    if wait > self.stall_s > 0:
+                        print(f"[hackrf] first data after {wait:.0f} s (hackrf_sweep was preparing its FFT)", flush=True)
                 now = time.time()            # binary records carry no timestamp
                 rec = self.recorder
                 stamp = csv_stamp(now) if rec is not None else None
@@ -320,8 +336,9 @@ class HackRFLive(RFSource):
         while not self._stop.wait(1.0):
             with self._proc_lock:
                 proc = self._proc
+                limit = self.stall_s if self._got_data else max(self.stall_s, self.start_grace_s)
                 if (proc is not None and proc.poll() is None and not self._stalled
-                        and time.monotonic() - self._last_line > self.stall_s):
+                        and time.monotonic() - self._last_line > limit):
                     self._stalled = True
                     self.stalls += 1
                     self._terminate(proc)
