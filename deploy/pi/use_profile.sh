@@ -5,6 +5,7 @@
 #     sudo bash deploy/pi/use_profile.sh site5g   # test: HackRF on 5.1 + 5.8 GHz only, Wi-Fi adapter on 2.4
 #     sudo bash deploy/pi/use_profile.sh home     # normal: hoppers = amber, recording off
 #     sudo bash deploy/pi/use_profile.sh site combined   # any profile + one never-stopping sweep over all its bands
+#     sudo bash deploy/pi/use_profile.sh site integrate  # any profile + combined sweep + long-FFT receiver (config/integrate.yaml)
 #     bash deploy/pi/use_profile.sh               # show which profile is active
 #
 # It only writes (or removes) one systemd drop-in,
@@ -22,6 +23,7 @@ if [[ $# -eq 0 ]]; then
   elif grep -q site.yaml "$DROPIN"; then echo "active profile: site"
   else echo "active profile: home"; fi
   [[ -f $DROPIN ]] && grep -q combined.yaml "$DROPIN" && echo "sweep mode: combined"
+  [[ -f $DROPIN ]] && grep -q integrate.yaml "$DROPIN" && echo "sweep mode: combined, integrate (long FFT)"
   systemctl is-active drone-detector || true
   exit 0
 fi
@@ -34,7 +36,8 @@ EXTRA=""
 case "${2:-}" in
   "") ;;
   combined) EXTRA=" --overlay config/combined.yaml" ;;
-  *) echo "usage: sudo bash $0 site|site5g|home [combined]" >&2; exit 2 ;;
+  integrate) EXTRA=" --overlay config/integrate.yaml" ;;
+  *) echo "usage: sudo bash $0 site|site5g|home [combined|integrate]" >&2; exit 2 ;;
 esac
 
 case "$1" in
@@ -55,7 +58,7 @@ CONF
     fi
     ;;
   *)
-    echo "usage: sudo bash $0 site|site5g|home [combined]" >&2
+    echo "usage: sudo bash $0 site|site5g|home [combined|integrate]" >&2
     exit 2
     ;;
 esac

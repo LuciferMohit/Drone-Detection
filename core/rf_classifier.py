@@ -27,6 +27,8 @@ Pipeline per band:
    10-40 MHz wide with a flat top are tracked across sweeps; a block whose
    duty cycle over the last ``window_sweeps`` exceeds ``duty_cycle`` is
    reported.
+
+4. **Digital link in the time-averaged spectrum (LINK)** - see ``LinkParams``.
 """
 
 from __future__ import annotations
@@ -74,6 +76,20 @@ class FHSSParams:
     # it must exceed the mean power of the rest of its own slice by this much.
     min_isolation_db: float = 12.0      # 0 = off
     isolation_window_mhz: float = 5.0   # = one hackrf_sweep capture slice
+    # Integrate mode: a wide signal is smooth, so the part of it that reaches a little
+    # way into the next capture slice is a clean narrow run at that slice's edge - it
+    # would count as a hop.  Drop narrow runs that touch a slice edge (a real hop that
+    # happens to straddle an edge is lost; the others are plenty).
+    reject_slice_edge: bool = False
+    # Channel raster (integrate mode only - it needs clean spectra).  The centre of
+    # every hop is measured to ~0.05 MHz.  Bluetooth (classic and LE), nRF24 mice and
+    # keyboards sit on whole MHz; ExpressLRS 2.4 GHz sits on 2400.4 + k MHz.  A hopper
+    # whose hops agree on a raster that is NOT whole MHz is reported as an RC link.
+    raster: bool = False
+    raster_min_offset_mhz: float = 0.25   # distance from a whole MHz to count as "off"
+    raster_tolerance_mhz: float = 0.10    # hops of one link agree within this
+    raster_min_hops: int = 12
+    raster_min_share: float = 0.8         # share of the off-raster hops that agree
 
 
 @dataclass
@@ -122,6 +138,89 @@ class BurstParams:
     carrier_guard_s: float = 15.0
 
 
+@dataclass
+class SparseParams:
+    """Sparse fixed-channel link: strong narrow bursts that keep returning to the SAME
+    frequency while the rest of the band stays quiet, in only a few percent of sweeps.
+    Too rare for BURST (>= 15 % of sweeps) and too short-lived for CARRIER.
+
+    Field test 20 Dec 2026, evening, 5.8 GHz: bursts at 5912.5 and 5938.5 MHz in 3-5 %
+    of sweeps during the Sanjay session (up to 35 dB over the floor).  In the no-drone
+    time of that day no 1 MHz line was hit more than 3 times in 30 s; the limit here is 6.
+    Not for 5.1 GHz as it is (steady background lines there reach 15 hits) and not for
+    2.4 GHz (Bluetooth returns to its channels all the time).
+    """
+    threshold_db: float = 15.0          # a hit: bin above the calibrated median by this
+    max_burst_mhz: float = 4.0          # only bursts up to this width are hits (wider = Wi-Fi, video)
+    line_mhz: float = 1.0               # a hit is counted on the line of the burst's centre, +-1 line
+    window_s: float = 30.0
+    min_hits: int = 6                   # sweeps with a hit on the line inside the window ...
+    min_line_duty: float = 0.0125       # ... and this share of them: 6 of the 480 sweeps per 30 s of the field recordings,
+                                        # so the margin stays the same when combined sweep mode looks more often
+    max_line_duty: float = 0.5          # above this it is a carrier, not sparse
+    max_other_per_sweep: float = 0.1    # bursts anywhere else per sweep (wide ones count per MHz): the band must be quiet
+    local_mhz: float = 10.0             # of the narrow bursts within this distance of the line ...
+    min_local_share: float = 0.6        # ... the line holds this share (a fixed channel, not slices of a wide one)
+    min_sweeps: int = 75
+    min_span_frac: float = 0.5
+
+
+@dataclass
+class LinkParams:
+    """Digital drone link found from how OFTEN each frequency is occupied.
+
+    DJI OcuSync / O4, SIYI, Herelink and similar links are OFDM blocks that are on
+    only part of the time (RFUAV captures: DJI Mini 3 1 ms every 5 ms, Avata 2 / O4
+    0.5 ms every 2.4 ms).  One sweep catches a piece of such a block or nothing.
+    Counting, per bin, the share of sweeps in which it was part of a WIDE lit run
+    (>= ``min_run_mhz`` at one instant) draws the whole block within seconds: a flat
+    top with steep edges whose width can be measured to about 1 MHz.
+
+    Counting occupancy instead of averaging power matters on real air: next to a
+    strong transmitter a power average is decided by the few strongest captures.
+
+    * 4 - ``narrow_max_mhz`` wide, strong enough to see its edges and flat right up to
+      them: a 5 / 10 MHz link.  Wi-Fi is never that narrow (OFDM 16.6-17.8 MHz;
+      802.11b is 13 MHz at -6 dB and rounded, not flat).  Reported as LINK.
+    * anything else up to ``max_width_mhz``: a 20 / 40 MHz link - or Wi-Fi - or too
+      weak to tell.  Reported with ``wide`` set, under its own alarm key.
+
+    Not counted: Bluetooth, hoppers and noise (1-2 MHz at one instant, never a wide
+    run).  Rejected: a block standing on occupied shoulders (two overlapping Wi-Fi
+    channels) and anything seen too rarely to trust (``min_events``): a network that
+    only sends beacons is caught in a few slices at random, which looks narrow.
+    """
+    window_s: float = 8.0
+    eval_every_s: float = 1.0
+    min_sweeps: int = 40
+    lit_db: float = 8.0                 # one sweep: a bin is lit above median + this
+    min_run_mhz: float = 2.0            # a wide run: this many MHz lit together ...
+    edge_run_mhz: float = 1.0           # ... or this many when it touches the edge of its capture slice
+    min_rate: float = 0.05              # block top: share of sweeps in which it was lit
+    min_events: int = 12                # ... and at least this many sweeps
+    smooth_mhz: float = 2.0
+    edge_ratio: float = 0.3             # the block ends where the rate falls to this share of its top
+    gap_mhz: float = 1.5                # holes this wide inside a block are bridged (fading notches)
+    min_width_mhz: float = 4.0
+    narrow_max_mhz: float = 11.5
+    max_width_mhz: float = 42.0
+    shoulder_mhz: float = 3.0           # just outside each edge ...
+    shoulder_ratio: float = 0.25        # ... the rate must be below this share of the top
+    narrow_min_db: float = 14.0         # LINK (not "wide") needs this level when lit, so its edges are measurable
+    edge_drop_db: float = 5.0           # ... and edges within this of the top (OFDM is flat, 802.11b is rounded)
+    confirm_evals: int = 3              # consecutive evaluations before it is reported
+    match_mhz: float = 2.5
+    # A strong transmitter also lights its skirts (adjacent-channel leakage, 25-40 dB
+    # down), up to the whole band.  Bins this far below the top of their run are not counted, so the block
+    # keeps its true width at any signal strength.
+    skirt_db: float = 18.0
+    skirt_reach_mhz: float = 12.0
+    # "Wide / not classified" blocks are reported only on bands that start at or above
+    # this frequency: on 2.4 GHz such a block is Wi-Fi nearly every time, so reporting
+    # it would keep the banner amber wherever there is a hotspot.  0 = report everywhere.
+    wide_from_mhz: float = 3000.0
+
+
 def _params_from(cls, d: Optional[dict]):
     d = d or {}
     valid = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
@@ -162,6 +261,39 @@ def count_distinct(centers: list[float], min_sep: float) -> int:
     return count
 
 
+def noise_shape(median_minus_p25_db: float) -> tuple[float, float]:
+    """``(mean / median, std / mean)`` of one bin's noise POWER, from how far its
+    25th percentile lies below its median in dB.
+
+    The lower half of the distribution is used because interference only adds
+    power: Bluetooth or Wi-Fi bursts during calibration inflate a mean or a standard
+    deviation, but hardly move the 25th percentile.  The power of a bin averaged
+    over ``k`` independent looks is Gamma(k): k = 1 for a single-FFT snapshot
+    (3.8 dB, -> 1.44, 1.0), k ~ 100 in integrate mode (0.3 dB, -> 1.004, 0.1).
+    Quantiles by the Wilson-Hilferty approximation.
+    """
+    d = float(median_minus_p25_db)
+    if not np.isfinite(d) or d <= 0:
+        return 1.0, 0.05
+
+    def spread(k: float) -> float:
+        a = 1.0 - 1.0 / (9.0 * k)
+        b = a - 0.6745 / (3.0 * np.sqrt(k))
+        return 30.0 * np.log10(a / b) if b > 0 else np.inf
+
+    lo, hi = 0.6, 5000.0
+    if d >= spread(lo):
+        k = lo
+    elif d <= spread(hi):
+        k = hi
+    else:
+        for _ in range(60):
+            mid = np.sqrt(lo * hi)
+            lo, hi = (mid, hi) if spread(mid) > d else (lo, mid)
+        k = np.sqrt(lo * hi)
+    return float(1.0 / (1.0 - 1.0 / (9.0 * k)) ** 3), float(1.0 / np.sqrt(k))
+
+
 # --------------------------------------------------------------------------- #
 # Baseline
 # --------------------------------------------------------------------------- #
@@ -178,6 +310,11 @@ class Baseline:
         self.spread: Optional[np.ndarray] = None
         self.calibrated_at: Optional[float] = None
         self.drift_db = 0.0               # band-wide offset applied since calibration
+        # Linear-power view of the noise, for detectors that average power over time:
+        # mean / median of a quiet bin (1.44 for single-FFT snapshots, ~1.0 in
+        # integrate mode) and std / mean of one sweep's bin (1.0 and ~0.1).
+        self.mean_over_median = 1.0
+        self.rel_std = 1.0
 
     @property
     def calibrated(self) -> bool:
@@ -211,6 +348,10 @@ class Baseline:
             self.median = med
             self.p90 = p90
             self.spread = np.maximum(p90 - med, 0.0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                p25 = np.nanpercentile(stack, 25, axis=0)
+            self.mean_over_median, self.rel_std = noise_shape(float(np.nanmedian(med - p25)))
             self.calibrated_at = frame.timestamp
             self._buf = []
             return True
@@ -255,11 +396,29 @@ class BandClassifier:
     """All RF detection state for a single band."""
 
     def __init__(self, band: BandConfig, baseline: BaselineParams, fhss: FHSSParams, vtx: VTXParams,
-                 carrier: Optional[dict] = None, burst: Optional[BurstParams] = None):
+                 carrier: Optional[dict] = None, burst: Optional[BurstParams] = None,
+                 link: Optional[LinkParams] = None, sparse: Optional[SparseParams] = None):
         self.band = band
         self.fp = fhss
         self.vp = vtx
         self.bp = burst or BurstParams()
+        self.lp = link or LinkParams()
+        self.sp = sparse or SparseParams()
+        # Sparse state: per sweep (t, burst-centre lines, the same +-1, lines under wide bursts); running counts.
+        self._sp_nlines = max(1, int(np.ceil((band.stop_mhz - band.start_mhz) / self.sp.line_mhz)))
+        self._sp_line = np.clip(((band.bin_centers_mhz() - band.start_mhz) // self.sp.line_mhz).astype(int),
+                                0, self._sp_nlines - 1)
+        self._sp_hist: deque[tuple[float, np.ndarray, np.ndarray, int]] = deque()
+        self._sp_own = np.zeros(self._sp_nlines, dtype=int)   # sweeps with a narrow burst centred on the line
+        self._sp_cnt = np.zeros(self._sp_nlines, dtype=int)   # ... on the line or a neighbour
+        self._sp_total = 0                                     # narrow bursts + lines under wide bursts, in the window
+        # Link state: per sweep (t, counted mask, level when counted, observed mask); running sums.
+        self._link_hist: deque[tuple[float, np.ndarray, np.ndarray, np.ndarray]] = deque()
+        self._link_cnt = np.zeros(band.num_bins)       # sweeps in which the bin was in a wide lit run
+        self._link_obs = np.zeros(band.num_bins)       # sweeps in which the bin was observed
+        self._link_db = np.zeros(band.num_bins)        # sum of its level (dB over the floor) in those sweeps
+        self._link_next = 0.0
+        self._link_tracks: list[dict[str, Any]] = []
         # Burst-link state: (timestamp, slots hit) per sweep, and recent carriers (t, MHz).
         self._burst_hist: deque[tuple[float, frozenset]] = deque()
         self._carrier_seen: deque[tuple[float, float]] = deque()
@@ -288,7 +447,7 @@ class BandClassifier:
         self._recent: deque[np.ndarray] = deque(maxlen=20)
         self.last_ts: Optional[float] = None
         # FHSS state
-        self._hops: deque[tuple[float, float, float]] = deque()  # (t, center, peak)
+        self._hops: deque[tuple[float, float, float, float]] = deque()  # (t, center, peak, measured centre)
         self._narrow_hist: deque[np.ndarray] = deque(maxlen=fhss.stationary_window_sweeps)
         self._wifi_masks: list[tuple[float, float, float]] = []  # (lo, hi, expires)
         self._slice: Optional[np.ndarray] = None     # capture-slice index per bin (lazy)
@@ -348,6 +507,12 @@ class BandClassifier:
             det = self._burst(frame, p, burst_mask)
             if det:
                 out.append(det)
+        if self.band.sparse:
+            det = self._sparse(frame, p)
+            if det:
+                out.append(det)
+        if self.band.link:
+            out.extend(self._link(frame, p))
         self.baseline.update_ema(p, fhss_mask | vtx_mask | burst_mask)
         return out
 
@@ -431,6 +596,186 @@ class BandClassifier:
                      "share": round(best_cnt / any_hit, 2), "window_sweeps": n},
         )
 
+    def _sparse(self, frame: SweepFrame, p: np.ndarray) -> Optional[RFDetection]:
+        sp = self.sp
+        now = frame.timestamp
+        bw = self.band.bin_width_mhz
+        with np.errstate(invalid="ignore"):
+            hit = (p - self.baseline.median) > sp.threshold_db
+        # One hit per NARROW burst, on the line of its centre.  Wide bursts (Wi-Fi, video)
+        # are not hits; they only make the band "not quiet".
+        centres, wide = [], 0
+        for s, e in find_runs(hit):
+            if (e - s) * bw <= sp.max_burst_mhz:
+                centres.append(int(self._sp_line[(s + e - 1) // 2]))
+            else:
+                wide += int(round((e - s) * bw / sp.line_mhz))
+        lines = np.unique(np.array(centres, dtype=int))
+        near = np.unique(np.clip(np.concatenate((lines - 1, lines, lines + 1)), 0, self._sp_nlines - 1)) \
+            if lines.size else lines
+        hist = self._sp_hist
+        hist.append((now, lines, near, wide))
+        self._sp_own[lines] += 1
+        self._sp_cnt[near] += 1
+        self._sp_total += int(lines.size) + wide
+        while hist[0][0] < now - sp.window_s:
+            _, l0, n0, w0 = hist.popleft()
+            self._sp_own[l0] -= 1
+            self._sp_cnt[n0] -= 1
+            self._sp_total -= int(l0.size) + w0
+        n = len(hist)
+        if not lines.size or n < sp.min_sweeps or now - hist[0][0] < sp.min_span_frac * sp.window_s:
+            return None
+        b = int(np.argmax(self._sp_cnt))
+        hits = int(self._sp_cnt[b])
+        if hits < sp.min_hits or not sp.min_line_duty <= hits / n <= sp.max_line_duty:
+            return None
+        if (self._sp_total - hits) / n > sp.max_other_per_sweep:
+            return None
+        # A fixed narrow channel, not slices of a wide one: its line holds most of the
+        # narrow bursts seen within local_mhz of it.
+        k = max(2, int(round(sp.local_mhz / sp.line_mhz)))
+        local = int(self._sp_own[max(0, b - k): b + k + 1].sum())
+        if hits < sp.min_local_share * local:
+            return None
+        center = self.band.start_mhz + (b + 0.5) * sp.line_mhz
+        sel = np.abs(self.freqs - center) <= 1.5 * sp.line_mhz
+        cur = p[sel]
+        peak = float(np.nanmax(cur)) if np.any(np.isfinite(cur)) else float("nan")
+        return RFDetection(
+            kind="SPARSE", band=self.band.name, center_mhz=center, bandwidth_mhz=2 * sp.line_mhz,
+            peak_dbm=peak, timestamp=now,
+            details={"hits": hits, "window_sweeps": n, "duty_cycle": round(hits / n, 3),
+                     "span_mhz": [center - 1.5 * sp.line_mhz, center + 1.5 * sp.line_mhz]},
+        )
+
+    # ------------------------------------------------------------------ #
+    def _slices(self) -> np.ndarray:
+        """Index of the hackrf_sweep capture slice (5 MHz, one instant) each bin belongs to."""
+        if self._slice is None:
+            w = max(self.fp.isolation_window_mhz, self.band.bin_width_mhz)
+            self._slice = np.floor((self.freqs - self.band.start_mhz) / w + 1e-9).astype(int)
+        return self._slice
+
+    def _link(self, frame: SweepFrame, p: np.ndarray) -> list[RFDetection]:
+        lp = self.lp
+        now = frame.timestamp
+        bw = self.band.bin_width_mhz
+        ex = p - self.baseline.median
+        obs = np.isfinite(ex)
+        with np.errstate(invalid="ignore"):
+            lit = ex > lp.lit_db
+        wide = np.zeros(lit.shape, dtype=bool)
+        sl = self._slices()
+        n_run, n_edge = max(1, int(round(lp.min_run_mhz / bw))), max(1, int(round(lp.edge_run_mhz / bw)))
+        for s, e in find_runs(lit):
+            at_edge = s == 0 or e == lit.size or sl[s - 1] != sl[s] or sl[e] != sl[e - 1]
+            if e - s >= n_run or (at_edge and e - s >= n_edge):
+                seg = ex[s:e]
+                wide[s:e] = seg >= float(np.max(seg)) - lp.skirt_db
+        level = np.where(wide, ex, 0.0)
+        self._link_hist.append((now, wide, level, obs))
+        self._link_cnt += wide
+        self._link_db += level
+        self._link_obs += obs
+        while self._link_hist and self._link_hist[0][0] < now - lp.window_s:
+            _, w0, l0, o0 = self._link_hist.popleft()
+            self._link_cnt -= w0
+            self._link_db -= l0
+            self._link_obs -= o0
+        n = len(self._link_hist)
+        if now < self._link_next or n < lp.min_sweeps:
+            return []
+        self._link_next = now + lp.eval_every_s
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            rate = np.where(self._link_obs >= lp.min_sweeps // 2, self._link_cnt / np.maximum(self._link_obs, 1), 0.0)
+            lvl = np.where(self._link_cnt > 0, self._link_db / np.maximum(self._link_cnt, 1), np.nan)
+        # The skirts of a very strong link also show up in the NEIGHBOURING capture slices,
+        # as weak runs of their own.  A bin does not count while an established bin within
+        # skirt_reach_mhz is more than skirt_db stronger.
+        w = max(1, int(round(lp.skirt_reach_mhz / bw)))
+        solid = (rate >= lp.min_rate) & (self._link_cnt >= lp.min_events / 2)
+        ref = np.pad(np.where(solid, np.nan_to_num(lvl, nan=-np.inf), -np.inf), w, constant_values=-np.inf)
+        ref = np.max(np.lib.stride_tricks.sliding_window_view(ref, 2 * w + 1), axis=1)
+        rate = np.where(np.nan_to_num(lvl, nan=-np.inf) >= ref - lp.skirt_db, rate, 0.0)
+        tracks, out = [], []
+        for lo, hi, top in self._link_blocks(rate):
+            width = (hi - lo + 1) * bw
+            center = float((self.freqs[lo] + self.freqs[hi]) / 2)
+            m = max(1, int(0.15 * (hi - lo + 1)))
+            top_db = float(np.nanmedian(lvl[lo + m: hi + 1 - m]))
+            k = max(1, int(round(1.0 / bw)))
+            # Edge level: over the outer 1 MHz of the SOLID part of the block.  A bin that
+            # only sometimes joins it (the first skirt bin of a very strong link) is not an edge.
+            solid = np.flatnonzero(rate[lo: hi + 1] >= 0.6 * top) + lo
+            lo2, hi2 = (int(solid[0]), int(solid[-1])) if solid.size >= 2 * k else (lo, hi)
+            edges_db = min(float(np.nanmedian(lvl[lo2: lo2 + k])), float(np.nanmedian(lvl[hi2 + 1 - k: hi2 + 1])))
+            narrow = (width <= lp.narrow_max_mhz and top_db >= lp.narrow_min_db
+                      and edges_db >= top_db - lp.edge_drop_db)
+            prev = next((t for t in self._link_tracks if abs(t["center"] - center) <= lp.match_mhz
+                         and abs(t["width"] - width) <= 2 * lp.match_mhz), None)
+            count = (prev["count"] if prev else 0) + 1
+            narrow_count = (prev["narrow"] if prev else 0) + 1 if narrow else 0
+            tracks.append({"center": center, "width": width, "count": count, "narrow": narrow_count})
+            if narrow_count < lp.confirm_evals and self.band.start_mhz < lp.wide_from_mhz:
+                continue
+            if count >= lp.confirm_evals:
+                cur = p[lo: hi + 1]
+                out.append(RFDetection(
+                    kind="LINK", band=self.band.name, center_mhz=center, bandwidth_mhz=width,
+                    peak_dbm=float(np.nanmax(cur)) if np.any(np.isfinite(cur)) else float("nan"),
+                    timestamp=now,
+                    details={"width_mhz": round(width, 1), "wide": narrow_count < lp.confirm_evals,
+                             "duty_cycle": round(top, 2), "level_db": round(top_db, 1),
+                             "edges_db": round(edges_db, 1), "window_sweeps": n,
+                             "span_mhz": [round(center - width / 2, 1), round(center + width / 2, 1)]},
+                ))
+        self._link_tracks = tracks
+        return out
+
+    def _link_blocks(self, rate: np.ndarray) -> list[tuple[int, int, float]]:
+        """Blocks in the occupancy ``rate`` with a flat top and quiet shoulders:
+        ``[(first bin, last bin, top rate), ...]``."""
+        lp = self.lp
+        bw = self.band.bin_width_mhz
+        x = rate
+        k = max(1, int(round(lp.smooth_mhz / bw)))
+        sm = np.convolve(np.pad(x, k // 2, mode="edge"), np.ones(k) / k, mode="valid")[: x.size]
+        ns = max(2, int(round(lp.shoulder_mhz / bw)))
+        gap = max(0, int(round(lp.gap_mhz / bw)))
+        used = np.zeros(x.size, dtype=bool)
+        blocks = []
+        for c in np.argsort(sm)[::-1]:
+            c = int(c)
+            if sm[c] < lp.min_rate:
+                break
+            if used[c]:
+                continue
+            top = float(sm[c])
+            lo = hi = c
+            for _ in range(2):                     # second pass with the top measured over the block
+                run = next(((s, e) for s, e in find_runs(x >= lp.edge_ratio * top, gap=gap) if s <= c < e), None)
+                if run is None:
+                    break
+                lo, hi = run[0], run[1] - 1
+                m = max(1, int(0.15 * (hi - lo + 1)))
+                inner = x[lo + m: hi + 1 - m] if hi - lo + 1 > 2 * m + 2 else x[lo: hi + 1]
+                top = float(np.median(inner))
+            used[max(0, lo - ns): hi + ns + 1] = True
+            width = (hi - lo + 1) * bw
+            if run is None or top < lp.min_rate or not lp.min_width_mhz <= width <= lp.max_width_mhz:
+                continue
+            if top * float(np.median(self._link_obs[lo: hi + 1])) < lp.min_events:
+                continue
+            left = x[max(0, lo - ns): lo]
+            right = x[hi + 1: hi + 1 + ns]
+            sides = [sd for sd in (left, right) if sd.size >= 2]
+            if not sides or any(float(np.mean(sd)) > lp.shoulder_ratio * top for sd in sides):
+                continue
+            blocks.append((lo, hi, top))
+        return blocks
+
     def _smooth(self, excess: np.ndarray) -> np.ndarray:
         """Centred moving average of the excess; NaN bins count as 'no signal'."""
         n = max(1, int(self.vp.smooth_bins))
@@ -491,7 +836,10 @@ class BandClassifier:
         self._narrow_hist.append(narrow_now)
 
         lin = np.power(10.0, p / 10.0) if fp.min_isolation_db > 0 else None
+        sl = self._slices() if fp.reject_slice_edge else None
         for s, e in candidates:
+            if sl is not None and (s == 0 or e == len(sl) or sl[s - 1] != sl[s] or sl[e] != sl[e - 1]):
+                continue
             seg = p[s:e]
             k = s + int(np.nanargmax(seg))
             center = float(self.freqs[k])
@@ -501,7 +849,7 @@ class BandClassifier:
                 continue                     # a piece of a wider burst, not a lone hop
             if float(np.max(ratio[s:e])) > fp.stationary_ratio:
                 continue
-            self._hops.append((t, center, float(p[k])))
+            self._hops.append((t, center, float(p[k]), self._hop_centre(p, s, e) if fp.raster else center))
 
         while self._hops and self._hops[0][0] < t - fp.window_s:
             self._hops.popleft()
@@ -513,6 +861,10 @@ class BandClassifier:
         if distinct < fp.min_distinct_hops:
             return None
         lo, hi = min(centers), max(centers)
+        details = {"distinct_hops": distinct, "hops_in_window": len(self._hops),
+                   "span_mhz": [round(lo, 1), round(hi, 1)]}
+        if fp.raster:
+            details.update(self._raster())
         return RFDetection(
             kind="FHSS",
             band=self.band.name,
@@ -520,16 +872,41 @@ class BandClassifier:
             bandwidth_mhz=hi - lo,
             peak_dbm=max(h[2] for h in self._hops),
             timestamp=t,
-            details={"distinct_hops": distinct, "hops_in_window": len(self._hops),
-                     "span_mhz": [round(lo, 1), round(hi, 1)]},
+            details=details,
         )
+
+    def _hop_centre(self, p: np.ndarray, s: int, e: int) -> float:
+        """Power-weighted centre of a hop (MHz), from its bins and one neighbour each
+        side, after taking the noise floor off."""
+        a, b = max(0, s - 1), min(p.size, e + 1)
+        floor = np.power(10.0, self.baseline.median[a:b] / 10.0) * self.baseline.mean_over_median
+        w = np.power(10.0, p[a:b] / 10.0) - floor
+        w = np.where(np.isfinite(w) & (w > 0), w, 0.0)
+        tot = float(w.sum())
+        return float((w * self.freqs[a:b]).sum() / tot) if tot > 0 else float(self.freqs[(s + e - 1) // 2])
+
+    def _raster(self) -> dict[str, Any]:
+        """Do the hops in the window share a channel raster that is not whole MHz?"""
+        fp = self.fp
+        frac = np.array([h[3] % 1.0 for h in self._hops])
+        dist = np.minimum(frac, 1.0 - frac)                       # distance from a whole MHz
+        off = dist >= fp.raster_min_offset_mhz
+        info: dict[str, Any] = {"on_whole_mhz": round(float(np.mean(~off)), 2)}
+        if int(off.sum()) < fp.raster_min_hops:
+            return info
+        med = float(np.median(frac[off]))
+        agree = off & (np.abs(frac - med) <= fp.raster_tolerance_mhz)
+        centres = [h[1] for h, a in zip(self._hops, agree) if a]
+        if (int(agree.sum()) >= fp.raster_min_hops and agree.sum() / off.sum() >= fp.raster_min_share
+                and count_distinct(centres, fp.min_separation_mhz) >= fp.min_distinct_hops):
+            info["raster_offset_mhz"] = round(med, 2)
+            info["raster_hops"] = int(agree.sum())
+        return info
 
     def _isolation_db(self, p: np.ndarray, lin: np.ndarray, s: int, e: int, k: int) -> float:
         """How far the spike at bin ``k`` stands above the rest of its capture slice (dB)."""
-        if self._slice is None:
-            w = max(self.fp.isolation_window_mhz, self.band.bin_width_mhz)
-            self._slice = np.floor((self.freqs - self.band.start_mhz) / w + 1e-9).astype(int)
-        others = self._slice == self._slice[k]
+        sl = self._slices()
+        others = sl == sl[k]
         others[max(0, s - 1):e + 1] = False          # the spike itself and one guard bin each side
         others &= np.isfinite(p)
         if int(others.sum()) < 3:
@@ -612,6 +989,8 @@ class RFClassifier:
         self.fhss_params = _params_from(FHSSParams, params.get("fhss"))
         self.vtx_params = _params_from(VTXParams, params.get("vtx"))
         self.burst_params = _params_from(BurstParams, params.get("burst"))
+        self.link_params = _params_from(LinkParams, params.get("link"))
+        self.sparse_params = _params_from(SparseParams, params.get("sparse"))
         self.bands = {b.name: b for b in bands}
         # Guards _per_band: the RF thread processes frames while the dashboard
         # thread may ask for a recalibration at any moment.
@@ -621,7 +1000,7 @@ class RFClassifier:
 
     def _new_band(self, b: BandConfig) -> BandClassifier:
         return BandClassifier(b, self.baseline_params, self.fhss_params, self.vtx_params, self.carrier_model,
-                              self.burst_params)
+                              self.burst_params, self.link_params, self.sparse_params)
 
     def reset(self) -> None:
         with self._lock:

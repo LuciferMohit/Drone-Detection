@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stand-in for ``hackrf_sweep`` (stdlib only) - same CLI flags, same CSV output.
+"""Stand-in for ``hackrf_sweep`` (stdlib only) - same CLI flags, same CSV output,
+and with ``-B`` the same binary records (integrate mode, e.g. ``-w 2470 -B``).
 
 Used by the test suite and handy for trying ``--mode live`` / ``hybrid``
 without a HackRF:  ``python main.py --mode hybrid --hackrf-binary tests/fake_hackrf_sweep.py``
@@ -14,9 +15,11 @@ Environment knobs:
 """
 
 import argparse
+import array
 import math
 import os
 import random
+import struct
 import sys
 import time
 from datetime import datetime
@@ -35,6 +38,7 @@ def main() -> int:
     ap.add_argument("-a", type=int, default=0)
     ap.add_argument("-d")
     ap.add_argument("-p")
+    ap.add_argument("-B", action="store_true")
     a, _ = ap.parse_known_args()
 
     fail = os.environ.get("FAKE_HACKRF_FAIL")
@@ -53,6 +57,15 @@ def main() -> int:
     floor = float(os.environ.get("FAKE_HACKRF_FLOOR", "-72")) - (0 if not a.a else 8)
     rate = float(os.environ.get("FAKE_HACKRF_RATE", "40"))
     bins = SEG // a.w
+    if a.B:
+        # Real tool: FFT size = 20e6 / w rounded up until (n + 4) % 8 == 0; a record holds n / 4 values.
+        n_fft = 20_000_000 // a.w
+        while (n_fft + 4) % 8:
+            n_fft += 1
+        bins = n_fft // 4
+        fine = 10 * math.log10(bins / 10)          # so that 500 kHz of fine bins add up to ``floor``
+        pool = [array.array("f", (floor - fine + random.gauss(0, 2.5) for _ in range(bins))) for _ in range(8)]
+        out = sys.stdout.buffer
     tones = []
     for spec in filter(None, os.environ.get("FAKE_HACKRF_TONE", "").split(";")):
         c, duty, lvl = (float(x) for x in spec.split(":"))
@@ -68,6 +81,15 @@ def main() -> int:
             base = lo_r * 1_000_000 + s * STEP
             for off in (0, 2, 1, 3):
                 f0 = base + off * SEG
+                if a.B:
+                    row = array.array("f", random.choice(pool))
+                    for c, lvl in lit:
+                        i0 = max(0, int((c - 1.0 - f0 / 1e6) * 1e6 / (SEG / bins)))
+                        i1 = min(bins, int((c + 1.0 - f0 / 1e6) * 1e6 / (SEG / bins)))
+                        for i in range(i0, i1):
+                            row[i] = lvl - fine
+                    out.write(struct.pack("<IQQ", 16 + 4 * bins, f0, f0 + SEG) + row.tobytes())
+                    continue
                 row = [random.gauss(floor, 2.5) for _ in range(bins)]
                 for c, lvl in lit:
                     for i in range(bins):

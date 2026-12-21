@@ -12,7 +12,13 @@ Two sweep modes (``rf.sweep_mode``):
   its band by frequency.  Fewer sweeps per second land on each band than during a
   cycle-mode dwell, but none of the time is blind.
 
-Raw IQ never enters Python - only the CSV power bins.
+Raw IQ never enters Python - only the power bins.
+
+Integrate mode (``rf.hackrf.fft_bin_hz``, e.g. 2470; see sources/hackrf_bin.py):
+``hackrf_sweep`` runs with a long FFT and binary output, and the fine bins are
+summed back onto the 500 kHz grid.  Each look then uses the whole 410 us block the
+HackRF delivers instead of its last 2.2 us.  Detection thresholds must match the
+mode - use config/integrate.yaml, which sets both.
 
 ``sweeps_per_band`` (config ``rf.sweeps_per_band``, default 60) sets how long the
 HackRF dwells on a band: every band switch closes and re-opens the USB device,
@@ -33,6 +39,7 @@ Failure handling:
 
 from __future__ import annotations
 
+import io
 import math
 import shutil
 import subprocess
@@ -43,6 +50,7 @@ from typing import Iterator, Optional
 
 from core.models import BandConfig, SweepFrame
 from sources.base import RFSource
+from sources.hackrf_bin import BandFolder, RecordReader, csv_stamp, fft_size_for, fold_aligned, folded_csv_line
 from sources.hackrf_csv import SweepParser
 
 
@@ -74,8 +82,15 @@ class HackRFLive(RFSource):
                  amp: int = 0, sweeps_per_band: int = DEFAULT_SWEEPS_PER_BAND,
                  serial: Optional[str] = None, bias_tee: bool = False, retry_s: float = 2.0,
                  extra_args: Optional[list[str]] = None, sweeps_per_burst: Optional[int] = None,
-                 stall_s: float = 6.0, sweep_mode: str = "cycle", **_ignored):
+                 stall_s: float = 6.0, sweep_mode: str = "cycle",
+                 fft_bin_hz: Optional[float] = None, **_ignored):
         super().__init__()
+        # Integrate mode: FFT bin width handed to hackrf_sweep (-w) instead of
+        # bin_width_hz; the fine bins are folded onto the bin_width_hz grid here.
+        self.fft_bin_hz = int(fft_bin_hz) if fft_bin_hz else None
+        self.fft_size = fft_size_for(self.fft_bin_hz) if self.fft_bin_hz else None
+        self._folders = {b.name: BandFolder(b) for b in bands} if self.fft_bin_hz else {}
+        self.records_in = 0
         self.sweep_mode = str(sweep_mode or "cycle").lower()
         self.bands = bands
         self.binary = binary
@@ -138,8 +153,10 @@ class HackRFLive(RFSource):
             cmd = [self.binary] + [a for b in self.bands for a in self._range(b)]
         else:
             cmd = [self.binary] + self._range(band)
-        cmd += ["-w", str(self.bin_width_hz), "-l", str(self.lna_gain), "-g", str(self.vga_gain),
-                "-a", str(self.amp)]
+        cmd += ["-w", str(self.fft_bin_hz or self.bin_width_hz), "-l", str(self.lna_gain),
+                "-g", str(self.vga_gain), "-a", str(self.amp)]
+        if self.fft_bin_hz:
+            cmd += ["-B"]                    # binary records: text cannot keep up with 8100-point FFTs
         if band is not None:
             cmd += ["-N", str(self.sweeps_per_band)]
         if self.serial:
@@ -148,7 +165,7 @@ class HackRFLive(RFSource):
             cmd += ["-p", "1"]
         cmd += self.extra_args
         # Line-buffer stdout so sweeps stream in as they complete.
-        if shutil.which("stdbuf"):
+        if not self.fft_bin_hz and shutil.which("stdbuf"):
             cmd = ["stdbuf", "-oL"] + cmd
         return cmd
 
@@ -223,6 +240,72 @@ class HackRFLive(RFSource):
             tail = " | ".join(list(self._stderr)[-3:]) or f"exit code {rc}"
             raise RuntimeError(f"hackrf_sweep produced no data ({tail})")
 
+    def _run_binary(self, band: Optional[BandConfig]) -> Iterator[SweepFrame]:
+        """Integrate mode: like ``_run_burst`` but reads ``hackrf_sweep -B`` records."""
+        bands = [band] if band is not None else list(self.bands)
+        folders = [self._folders[b.name] for b in bands]
+        for fo in folders:
+            fo.flush()                       # discard any partial sweep from an earlier run
+        reader = RecordReader()
+        route: dict[int, Optional[BandConfig]] = {}
+        with self._proc_lock:
+            if self.stopped:
+                return
+            self._proc = subprocess.Popen(self.command(band), stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+            proc = self._proc
+            self._last_line = time.monotonic()
+            self._stalled = False
+        err = io.TextIOWrapper(proc.stderr, errors="replace")
+        t_err = threading.Thread(target=self._drain_stderr, args=(err,), daemon=True)
+        t_err.start()
+        produced = 0
+        try:
+            assert proc.stdout is not None
+            while not self.stopped:
+                chunk = proc.stdout.read(1 << 17)
+                if not chunk:
+                    break
+                self._last_line = time.monotonic()
+                now = time.time()            # binary records carry no timestamp
+                rec = self.recorder
+                stamp = csv_stamp(now) if rec is not None else None
+                for lows, highs, vals in reader.feed(chunk):
+                    # One numpy call folds every record of the chunk (they all start on a
+                    # grid edge when the bands start on whole MHz, which -f requires).
+                    db = fold_aligned(vals, int(highs[0] - lows[0]), self.bin_width_hz)
+                    for i in range(lows.size):
+                        lo = int(lows[i])
+                        b = route.get(lo, False)
+                        if b is False:
+                            b = route[lo] = band_for_hz(bands, lo)
+                        if b is None:
+                            continue
+                        fo = self._folders[b.name]
+                        grid = fo.grid_aligned(lo, db.shape[1])
+                        folded = (grid, db[i]) if grid is not None else fo.fold(lo, int(highs[i]), vals[i])
+                        if rec is not None:
+                            rec.write_line(folded_csv_line(now, lo, folded[0], folded[1], b, self.fft_size, stamp))
+                        frame = fo.feed(lo, int(highs[i]), vals[i], now, folded)
+                        if frame is not None:
+                            produced += 1
+                            yield frame
+            self.records_in += reader.records
+            if not self.stopped:
+                for fo in folders:
+                    frame = fo.flush()
+                    if frame is not None:
+                        produced += 1
+                        yield frame
+        finally:
+            self._terminate(proc)
+            t_err.join(timeout=1)
+        if self._stalled and not self.stopped:
+            raise RuntimeError(f"hackrf_sweep stopped delivering data for {self.stall_s:.0f} s - restarted it")
+        if produced == 0 and not self.stopped:
+            tail = " | ".join(list(self._stderr)[-3:]) or f"exit code {proc.returncode}"
+            raise RuntimeError(f"hackrf_sweep produced no data in integrate mode, -w {self.fft_bin_hz} -B ({tail})")
+
     def _terminate(self, proc: subprocess.Popen) -> None:
         if proc.poll() is None:
             proc.terminate()
@@ -255,7 +338,7 @@ class HackRFLive(RFSource):
                 if self.stopped:
                     return
                 try:
-                    for frame in self._run_burst(band):
+                    for frame in (self._run_binary(band) if self.fft_bin_hz else self._run_burst(band)):
                         self.frames_out[frame.band.name] += 1
                         yield frame
                     self.bursts += 1
@@ -289,5 +372,6 @@ class HackRFLive(RFSource):
                 self._terminate(self._proc)
 
     def status(self) -> dict:
-        return {"source": self.name, "mode": self.sweep_mode, "bursts": self.bursts, "frames": dict(self.frames_out),
+        return {"source": self.name, "mode": self.sweep_mode, "fft_size": self.fft_size or 44,
+                "bursts": self.bursts, "frames": dict(self.frames_out),
                 "error": self.last_error, "stalls": self.stalls, "amp": self.amp, "lna": self.lna_gain, "vga": self.vga_gain}

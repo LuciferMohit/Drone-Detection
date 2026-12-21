@@ -85,6 +85,45 @@ locks onto the first frequency range that changes, measures it (and checks it is
 image by shifting the tuning grid), then asks for the drone OFF again to confirm.
 Results go to `hunt/<date-time>/report.md`.
 
+### Integrate mode (long FFT), the link detector and the channel raster
+For every tuning the HackRF hands over a 410 µs block of samples, but `hackrf_sweep -w 500000`
+analyses only its last 2.2 µs (a 44-point FFT) — 99.5 % of the received signal is thrown away.
+**Integrate mode** (`config/integrate.yaml`) runs `hackrf_sweep -w 2470 -B` (8100-point FFT over
+the block, binary output) and adds the fine bins back up to the 500 kHz grid
+(`sources/hackrf_bin.py`): 184× more signal per look, bin noise ±5.6 dB → ±0.45 dB, thresholds a
+few dB instead of 11–20 dB. It includes the combined sweep.
+```bash
+sudo bash deploy/pi/use_profile.sh site integrate      # or site5g integrate
+```
+Three detectors came with it (the first two also work in the normal snapshot mode):
+* **Link detector** (`rf.link`, bands with `link: true`) — counts how often each frequency is part
+  of a *wide* lit run and finds flat blocks with steep edges. A 5/10 MHz block that is strong enough
+  to measure is a digital drone link, never Wi-Fi → `RF:LINK:` (red in the site profiles). Anything
+  wider, or too weak to classify → `RF:WLINK:` (red on 5 GHz at the site; not reported on 2.4 GHz,
+  where it is nearly always a hotspot — `rf.link.wide_from_mhz`). A DJI-type link on 2.4 GHz was
+  invisible before this.
+* **Sparse detector** (`rf.sparse`, 5.8 GHz) — narrow bursts that keep returning to one frequency
+  in a few percent of sweeps while the band is otherwise quiet → `RF:SPARSE:` (red in the site
+  profiles). On the 20 Dec recordings it catches all three evening episodes of the 5912.5 / 5938.5 MHz
+  bursts (12–26 s after they start; one of three before), with no hit in the no-drone time.
+* **Channel raster** (integrate mode only) — the centre of every hop is measured to ~0.05 MHz.
+  Bluetooth sits on whole MHz; ExpressLRS sits on 2400.4 + k MHz. A hopper that agrees on a raster
+  that is not whole MHz is reported as `RF:RCLINK:` — red, where a plain 2.4 GHz hopper is amber.
+
+Measured in simulation only (`scripts/sensitivity.py`, sample-level model of `hackrf_sweep`) — it is
+**not yet run on the Pi**. First test, in this order:
+```bash
+.venv/bin/python scripts/bench_integrate.py --overlay config/pi.yaml --overlay config/site.yaml   # 1. CPU: must say OK
+sudo bash deploy/pi/use_profile.sh site integrate    # 2. drones OFF for 10 minutes: the banner must not go red
+                                                     #    (dashboard: watch "stalls" and CPU temperature)
+# 3. one drone at a time, walking away until it is lost; note the distance. Repeat with "site" alone.
+sudo bash deploy/pi/use_profile.sh site              # back to the normal receiver at any time
+```
+If step 1 or 2 shows the Pi cannot keep up, set `rf.hackrf.fft_bin_hz: 4445` (4500-point FFT).
+Recordings made in integrate mode replay with `--overlay config/integrate.yaml`; the replay tool
+warns when a recording and the thresholds do not match. `hackrf_sweep` 2024.02.1 or newer is
+recommended (older builds can time out on a slow first FFT).
+
 ### Dashboard controls, access token and health bar
 Buttons: START / STOP, **RECALIBRATE (8s)** (re-learn the RF noise floor after moving the antenna),
 **MUTE / UNMUTE BUZZER**, **START / STOP RECORDING** (raw sweeps, see below). A health bar shows HackRF
@@ -147,8 +186,8 @@ Everything else is in `config/settings.yaml` (bands, thresholds, gains, channels
 |---|---|
 | `CALIBRATING` | first 8 s per band: learning the noise floor — keep drones away |
 | `CLEAR (SCANNING)` | sensors working, nothing detected |
-| `POSSIBLE DRONE (UNCONFIRMED)` | amber, no buzzer: only a 2.4/5.8 GHz frequency hopper is active. Could be a drone control link, but Bluetooth (phone ↔ smartwatch, earbuds), wireless keyboards/mice look the same to `hackrf_sweep` |
-| `DRONE IN VICINITY!` | red + buzzer: at least one confirmed detection — 5.8 GHz VTX/downlink, drone Wi-Fi (OUI/SSID) or Remote ID (RF held 8 s, Wi-Fi 20 s after last sighting) |
+| `POSSIBLE DRONE (UNCONFIRMED)` | amber, no buzzer: only "weak" detections are active (`engine.weak_key_prefixes`): at home a frequency hopper, carrier, burst or digital-link block; at the site a 2.4 GHz hopper or a Wi-Fi-wide block on 2.4 GHz. Could be a drone, but Bluetooth and Wi-Fi look the same |
+| `DRONE IN VICINITY!` | red + buzzer: at least one confirmed detection — 5.8 GHz VTX/downlink, drone Wi-Fi (OUI/SSID), Remote ID, and in the site profiles also analog video carriers, digital links and (integrate mode) an ExpressLRS-type hopper (RF held 8 s, Wi-Fi 20 s after last sighting) |
 | `DEGRADED (RF STALE)` | one sensor has stopped delivering data (e.g. no HackRF sweep for 10 s); the other keeps scanning. Amber LED blinks |
 | `SENSORS OFFLINE` | every enabled sensor is dead or stale (or none is enabled) — the unit is blind, never shown as CLEAR; the reason and fix are shown underneath. Green LED off, amber blinks |
 | `STOPPED` | press START |
@@ -164,6 +203,12 @@ one band per process (`-N rf.sweeps_per_band`, default 60, time-sliced 2.4 GHz �
    recent sweeps (fixed carriers, spurs) are ignored.
 3. **VTX** (5.8 GHz) — excess over p90 averaged over 2.5 MHz, > 4 dB, forming a flat 10–40 MHz block that is
    present in > 70 % of the last 20 sweeps with steady power (σ ≤ 2.5 dB) and width (σ ≤ 2.5 MHz).
+
+4. **Carrier** (5.8 GHz) — a persistent narrow peak that stands above both shoulders (analog FPV video).
+5. **Burst** — strong bursts that keep landing in the same ~15 MHz window in ≥ 15 % of sweeps.
+6. **Link** — occupancy counting: a flat block with steep edges; 5/10 MHz wide = drone link (see above).
+7. **Sparse** (5.8 GHz) — ≥ 6 narrow bursts on one 1 MHz line in 30 s, the rest of the band quiet.
+8. **Channel raster** (integrate mode) — hop centres that agree on a raster off whole MHz = RC link.
 
 **Wi-Fi** (`core/wifi_classifier.py`): OUI on addr1/2/3 (RSSI only credited when the drone is the
 transmitter), SSID prefix (`TELLO-`, `RMTT-`, `DJI-`, `Spark-`, `Mavic-`, `Phantom-`, `Parrot-`,
@@ -185,7 +230,11 @@ Location decoded). Channel hopper: 1/6/11 first, then 2.4 GHz, then 5 GHz; unsup
 * **Bluetooth** (phone ↔ smartwatch, earbuds, speakers) hops across 2402–2480 MHz exactly like a drone control link, so FHSS detections are
   treated as *unconfirmed* (amber, no buzzer). A drone with **only** a control link and no 5.8 GHz video, drone Wi-Fi or Remote ID
   therefore stays amber. To make FHSS alone sound the red alarm again set `engine.weak_key_prefixes: []` in `settings.yaml`.
-* **DJI OcuSync / O3 / O4** downlinks change channel; VTX tracking may not lock — needs testing with a real DJI drone.
+* **DJI OcuSync / O3 / O4** downlinks are short bursts (about 20 % on air) that change channel; the link
+  detector is built for them, but it has only been run on simulated DJI signals and on old recordings —
+  it needs a test with a real DJI drone. A 20/40 MHz DJI link on 2.4 GHz is not told apart from Wi-Fi.
+* **5 GHz Wi-Fi near the unit** looks like a digital drone link (red in the site profiles). Keep hotspots on 2.4 GHz.
+* **Integrate mode is simulation-tested only**: real air has multipath, spurs and overload the model lacks.
 * **Remote ID over Bluetooth** and Wi-Fi NAN action frames are not decoded (Wi-Fi beacon Remote ID is).
 * `hackrf_sweep` dB values are uncalibrated (relative); RSSI columns for RF are relative, not true dBm.
 
@@ -195,12 +244,13 @@ config/settings.yaml      all tunables
 config/pi.yaml            Raspberry Pi overlay (GPIO on, LAN dashboard, no speaker)
 core/                     detection logic — no hardware imports
   models.py               SweepFrame, WiFiHit, RFDetection, DetectionEvent
-  rf_classifier.py        baseline, FHSS, VTX
+  rf_classifier.py        baseline, FHSS (+ channel raster), VTX, carrier, burst, sparse, link
   wifi_classifier.py      OUI / SSID / ASTM Remote ID
   detector_engine.py      fuses both sensors, state machine, whitelist hook (DetectionFilter)
 sources/                  everything that produces data
   base.py                 RFSource / WiFiSource interfaces
   hackrf_csv.py           hackrf_sweep CSV → SweepFrame
+  hackrf_bin.py           integrate mode: hackrf_sweep -B records → fine bins folded onto the grid
   hackrf_live.py          hackrf_sweep subprocess, band time-slicing, unplug/retry
   raw_recorder.py         raw hackrf_sweep flight recorder (rotation + size cap)
   wifi_live.py            monitor mode (auto + restore), iw channel hopper, Scapy sniffer
@@ -209,8 +259,11 @@ ui/web_dashboard.py       stdlib http.server dashboard
 deploy/pi/                setup.sh + systemd unit for the Raspberry Pi
 docs/HARDWARE_PI.md       Pi + HackRF parts list, wiring, bring-up checklist
 scripts/replay_sweep.py   offline replay of a raw recording through the detector
+scripts/sensitivity.py    how weak a signal still alarms: simulated signals through the real pipeline
+scripts/bench_integrate.py  can this computer keep up with integrate mode? (no HackRF needed)
 tests/                    pytest suite, fake_hackrf_sweep.py
   simulators/             test-only synthetic hackrf_sweep / 802.11 generators (never used by the app)
+    sweep_physics.py      sample-level model of hackrf_sweep (IQ in, the tool's dB bins out)
 ```
 
 ## Tests

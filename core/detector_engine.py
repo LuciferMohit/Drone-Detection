@@ -48,7 +48,8 @@ SENSOR_FAULT_LABEL = {"RF": "RF STALE", "WI-FI": "WI-FI OFFLINE"}
 LEVEL_CLEAR, LEVEL_POSSIBLE, LEVEL_ALERT = 0, 1, 2
 
 # Detection keys that can only raise the amber POSSIBLE state on their own.
-DEFAULT_WEAK_KEY_PREFIXES: tuple[str, ...] = ("RF:FHSS:", "RF:CARRIER:", "RF:BURST:", "WIFI:PROBE:")
+DEFAULT_WEAK_KEY_PREFIXES: tuple[str, ...] = ("RF:FHSS:", "RF:CARRIER:", "RF:BURST:", "RF:SPARSE:", "RF:LINK:", "RF:WLINK:",
+                                             "WIFI:PROBE:")
 
 
 class AlertSinkLike(Protocol):
@@ -237,6 +238,11 @@ class DetectorEngine:
             key = f"RF:FHSS:{d.band}"
             typ = "FHSS control link"
             label = f"{lo:.0f}-{hi:.0f} MHz ({d.details.get('distinct_hops')} hops)"
+            if d.details.get("raster_offset_mhz") is not None:
+                # Its channels are not on whole MHz, so it is not Bluetooth: own key.
+                key = f"RF:RCLINK:{d.band}"
+                typ = "RC control link (ExpressLRS-type channel raster, not Bluetooth)"
+                label += f", channels on x.{int(round(d.details['raster_offset_mhz'] * 100)):02d} MHz"
         elif d.kind == "CARRIER":
             key = f"RF:CARRIER:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
             typ = "Persistent carrier (possible analog FPV)"
@@ -246,6 +252,18 @@ class DetectorEngine:
             key = f"RF:BURST:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
             typ = "Digital drone link (bursty, one channel)"
             label = f"{lo:.0f}-{hi:.0f} MHz ({d.details.get('duty_cycle', 0):.0%} of sweeps)"
+        elif d.kind == "SPARSE":
+            key = f"RF:SPARSE:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
+            typ = "Digital link (sparse bursts on one fixed frequency)"
+            label = (f"{d.center_mhz:.1f} MHz ({d.details.get('hits', 0)} bursts in "
+                     f"{d.details.get('window_sweeps', 0)} sweeps)")
+        elif d.kind == "LINK":
+            wide = bool(d.details.get("wide"))
+            key = f"RF:{'WLINK' if wide else 'LINK'}:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
+            typ = ("Digital link, not classified (20/40 MHz drone link, Wi-Fi, or too weak to tell)" if wide
+                   else "Digital drone link (5/10 MHz OFDM, not Wi-Fi)")
+            label = (f"{d.center_mhz:.1f} MHz ({d.bandwidth_mhz:.1f} MHz wide, "
+                     f"{d.details.get('duty_cycle', 0):.0%} of sweeps)")
         else:
             # Bucket by 5 MHz so a single VTX keeps one key.
             key = f"RF:VTX:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"

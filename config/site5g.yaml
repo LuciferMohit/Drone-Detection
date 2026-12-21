@@ -28,8 +28,8 @@ rf:
   record_max_total_mb: 8192
   sweeps_per_band: 120
   bands:                        # replaces the whole list (lists are not merged)
-    - { name: "5.1", start_mhz: 5150, stop_mhz: 5250, fhss: false, vtx: true, burst: true }
-    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true }
+    - { name: "5.1", start_mhz: 5150, stop_mhz: 5250, fhss: false, vtx: true, burst: true, link: true }
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true, link: true, sparse: true }
   carrier:
     window_sweeps: 20
   fhss:

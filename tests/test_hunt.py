@@ -21,7 +21,9 @@ def _run(tmp_path, monkeypatch, tone_on, tone_off, ranges="2400:2500,5700:5800")
         steps.append(msg.split(" - ")[0])
         os.environ["FAKE_HACKRF_TONE"] = tone_on if ("SEARCH" in msg) else tone_off
 
-    a = hunt.argparse.Namespace(dwell=1.5, rounds=1, focus_s=2.0, iq_s=0.0, thr_db=15.0, min_rise=0.03,
+    # dwell 3 s: a transmitter on in 20 % of ~400 sweeps gives z ~ 9 against the limit of 6.
+    # (With 1.5 s it was z ~ 6.5 and the test failed about one run in ten.)
+    a = hunt.argparse.Namespace(dwell=3.0, rounds=1, focus_s=2.0, iq_s=0.0, thr_db=15.0, min_rise=0.03,
                                 min_z=6.0, lna=32, vga=32, amp=0, out=str(tmp_path))
     h = hunt.Hunt(a, hunt.Sweeper(FAKE, 32, 32, 0, 500000), ask, lambda s: None)
     return h.run(hunt.parse_ranges(ranges)), steps, h

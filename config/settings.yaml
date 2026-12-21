@@ -28,12 +28,14 @@ rf:
   record_max_file_mb: 50        # start a new file after this size
   record_max_total_mb: 1024     # delete oldest recordings above this total
   bands:
-    - { name: "2.4", start_mhz: 2400, stop_mhz: 2485, fhss: true, vtx: false }
+    # link: digital drone link found in the time-averaged spectrum - see rf.link below.
+    - { name: "2.4", start_mhz: 2400, stop_mhz: 2485, fhss: true, vtx: false, link: true }
     # 5645-5945 MHz covers every common 5.8 GHz FPV video channel: Band E (E4 5645 ...
     # E8 5945), Raceband R1-R8 (5658-5917), A/B/F.  A 5725-5875 window misses R1/R2/R7/R8.
     # 300 MHz = 15 hackrf_sweep tuning steps per sweep (2.4 GHz: 5).
     # burst: digital drone links (SIYI/Skydroid/Herelink, DJI) - see rf.burst below.
-    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true }
+    # sparse: rare narrow bursts that keep returning to one frequency - see rf.sparse below.
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true, link: true, sparse: true }
     # TBS Crossfire / 900 MHz ExpressLRS.  Off by default: needs a 900 MHz-capable
     # antenna, and in India the GSM-900 uplink (890-915 MHz) is a frequency-hopping
     # phone signal that can look like a drone control link - keep stop_mhz <= 890
@@ -107,6 +109,32 @@ rf:
     carrier_guard_mhz: 12.0     # next to an analog FPV carrier = the same drone, not a 2nd link
     carrier_guard_s: 15.0
 
+  # Sparse fixed-channel link (bands with `sparse: true`, 5.8 GHz only): strong narrow
+  # bursts that return to the SAME frequency in a few percent of sweeps while the rest
+  # of the band is quiet - too rare for the burst detector, too short for the carrier
+  # detector.  20 Dec 2026 evening: bursts at 5912.5 / 5938.5 MHz in 3-5 % of sweeps in
+  # the Sanjay session; in no-drone time no line was hit more than 3 times in 30 s.
+  sparse:
+    threshold_db: 15.0          # a hit: bin above the calibrated median
+    window_s: 30.0
+    min_hits: 6                 # sweeps with a hit on one 1 MHz line (+-1) in the window
+    max_other_per_sweep: 0.1    # hits elsewhere in the band per sweep (must be quiet)
+
+  # Digital link from occupancy (bands with `link: true`): how often each frequency is
+  # part of a wide lit run -> flat blocks with steep edges.  5/10 MHz wide and strong
+  # enough to measure = a drone link, never Wi-Fi (key RF:LINK:).  Wider or too weak to
+  # classify = RF:WLINK: (reported on 5 GHz only; on 2.4 GHz that is the hotspot).
+  # 20 Dec recordings: no RF:LINK: in the morning / evening no-drone time; it did find a
+  # 10 MHz-wide channel-changing link on 2.4 GHz during the whole midday session.
+  link:
+    window_s: 8.0
+    lit_db: 8.0                 # one sweep: a bin is lit above median + this
+    min_rate: 0.05              # block top: lit in at least this share of sweeps ...
+    min_events: 12              # ... and at least this many sweeps
+    narrow_max_mhz: 11.5        # up to here it is a 5/10 MHz link (Wi-Fi OFDM is 16.6 MHz)
+    narrow_min_db: 14.0         # ... if it is this strong when lit (so the edges are measurable)
+    wide_from_mhz: 3000.0       # report wide / unclassified blocks only on bands above this
+
   vtx:
     threshold_db: 4.0           # on the 5-bin moving average of excess over p90
     smooth_bins: 5              # 5 x 500 kHz = 2.5 MHz averaging window
@@ -156,7 +184,11 @@ engine:
   # Set to [] to make FHSS alone trigger the red alarm again.
   # "WIFI:PROBE:" = a phone asking for a drone network it once joined (the drone
   # itself may be absent); drone beacons, vendor MACs and Remote ID stay strong.
-  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:", "RF:BURST:", "WIFI:PROBE:"]
+  # "RF:LINK:" (5/10 MHz digital link) and "RF:WLINK:" (20/40 MHz link, or Wi-Fi) are
+  # amber at home, where neighbours' Wi-Fi is everywhere; the site profiles make
+  # them red.  "RF:RCLINK:" (hopper that is not on Bluetooth's channels, integrate
+  # mode only) is never weak.
+  weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:", "RF:BURST:", "RF:SPARSE:", "RF:LINK:", "RF:WLINK:", "WIFI:PROBE:"]
 
 alerts:
   sound: true

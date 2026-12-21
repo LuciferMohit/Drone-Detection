@@ -51,7 +51,8 @@ def build_bands(cfg: dict[str, Any]) -> list[BandConfig]:
     bw = float(cfg["rf"].get("hackrf", {}).get("bin_width_hz", 500_000))
     return [BandConfig(name=str(b["name"]), start_mhz=float(b["start_mhz"]), stop_mhz=float(b["stop_mhz"]),
                        bin_width_hz=bw, fhss=bool(b.get("fhss", True)), vtx=bool(b.get("vtx", False)),
-                       burst=bool(b.get("burst", False)))
+                       burst=bool(b.get("burst", False)), link=bool(b.get("link", False)),
+                       sparse=bool(b.get("sparse", False)))
             for b in cfg["rf"]["bands"] if b.get("enabled", True)]
 
 
@@ -68,6 +69,23 @@ def hackrf_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:
     hk["sweeps_per_band"] = int(n if n is not None else legacy if legacy is not None else DEFAULT_SWEEPS_PER_BAND)
     hk["sweep_mode"] = str(cfg["rf"].get("sweep_mode", "cycle"))
     return hk
+
+
+def receiver_mismatch(cfg: dict[str, Any], integrated: Optional[bool] = None) -> Optional[str]:
+    """Thresholds and receiver mode must match: integrate-mode thresholds (a few dB) on
+    single-FFT snapshots (+-5.6 dB of noise per bin) would alarm on noise.  ``integrated``
+    says what the data really is (replay); ``None`` = what the config asks the HackRF for."""
+    rf = cfg["rf"]
+    if integrated is None:
+        integrated = bool((rf.get("hackrf") or {}).get("fft_bin_hz"))
+    low = float((rf.get("fhss") or {}).get("threshold_db", 12.0)) < 8.0
+    if low and not integrated:
+        return ("the thresholds are integrate-mode values (rf.fhss.threshold_db < 8) but the sweep data is "
+                "single-FFT snapshots: expect false alarms. Use config/integrate.yaml as a whole, or none of it")
+    if integrated and not low:
+        return ("the sweep data is integrated (long FFT) but the thresholds are snapshot-mode values: "
+                "it works, but far less sensitively than it could. Add config/integrate.yaml")
+    return None
 
 
 def resolve_path(d: str) -> str:
@@ -115,7 +133,7 @@ def build_engine(cfg: dict[str, Any], bands: Optional[list[BandConfig]] = None) 
     eng = cfg.get("engine", {})
     return DetectorEngine(
         bands if bands is not None else build_bands(cfg),
-        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx", "carrier", "burst")},
+        rf_params={k: cfg["rf"].get(k) for k in ("baseline", "fhss", "vtx", "carrier", "burst", "link", "sparse")},
         wifi_params=cfg["wifi"],
         rf_hold_s=float(eng.get("rf_hold_s", 8.0)),
         wifi_hold_s=float(eng.get("wifi_hold_s", 20.0)),
@@ -640,6 +658,9 @@ def main() -> int:
 
     app = App(cfg)
     if cfg["rf"].get("enabled", True):
+        mismatch = receiver_mismatch(cfg)
+        if mismatch:
+            print(f"\033[1;33m[warning]\033[0m {mismatch}", flush=True)
         est = estimated_band_revisit_s(cfg)
         # +2 s: after the HackRF returns, a detector needs a moment to see the signal again.
         if est > 0 and app.engine.rf_hold_s <= est + 2.0:

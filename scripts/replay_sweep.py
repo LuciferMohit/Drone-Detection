@@ -35,7 +35,7 @@ import numpy as np  # noqa: E402
 
 from core.detector_engine import STATE_ALERT, STATE_CALIBRATING, STATE_CLEAR, STATE_POSSIBLE  # noqa: E402
 from core.models import BandConfig, SweepFrame  # noqa: E402
-from main import build_bands, build_engine, deep_merge, load_config  # noqa: E402
+from main import build_bands, build_engine, deep_merge, load_config, receiver_mismatch  # noqa: E402
 from sources.hackrf_csv import SweepParser  # noqa: E402
 
 LEVEL = {STATE_ALERT: "RED", STATE_POSSIBLE: "AMBER", STATE_CLEAR: "CLEAR", STATE_CALIBRATING: "CALIBRATING"}
@@ -278,6 +278,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     for path in args.overlay:
         cfg = deep_merge(cfg, load_config(path))
     cfg.pop("mode", None)
+
+    # Column 6 of a line is the FFT size: 20-44 for a normal recording, thousands for
+    # one made in integrate mode (sources/hackrf_bin.py writes the folded sweeps).
+    for line in read_lines(args.capture, {}):
+        parts = line.split(",", 6)
+        if len(parts) >= 7:
+            try:
+                mismatch = receiver_mismatch(cfg, integrated=float(parts[5]) >= 200)
+            except ValueError:
+                continue
+            if mismatch:
+                print(f"[warning] {mismatch}", file=sys.stderr)
+            break
 
     report = replay(args.capture, cfg, rate=args.rate)
     if args.json:

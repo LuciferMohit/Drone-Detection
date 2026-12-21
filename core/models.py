@@ -25,6 +25,8 @@ class BandConfig:
     fhss: bool = True         # run the FHSS control-link detector on this band
     vtx: bool = False         # run the wideband VTX / downlink detector on this band
     burst: bool = False       # run the bursty digital-link detector on this band
+    sparse: bool = False      # run the sparse fixed-channel detector on this band (5.8 GHz)
+    link: bool = False        # run the time-averaged digital-link (OFDM block) detector on this band
 
     @property
     def bin_width_mhz(self) -> float:
@@ -77,7 +79,7 @@ class WiFiHit:
 class RFDetection:
     """Raw output of the RF classifier for one sweep."""
 
-    kind: str                         # "FHSS", "VTX" or "CARRIER"
+    kind: str                         # "FHSS", "VTX", "CARRIER", "BURST", "SPARSE" or "LINK"
     band: str
     center_mhz: float
     bandwidth_mhz: float

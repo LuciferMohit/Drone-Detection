@@ -1,0 +1,41 @@
+# Integrate mode: use ALL of the signal the HackRF already delivers.
+#
+# For every tuning the HackRF hands over a 410 us block of samples, but with the
+# normal "-w 500000" hackrf_sweep analyses only its last 2.2 us (a 44-point FFT) and
+# throws the other 99.5 % away.  Here hackrf_sweep runs an 8100-point FFT over the
+# block (-w 2470, binary output) and the detector adds the fine bins back up to its
+# 500 kHz grid (sources/hackrf_bin.py).  Each look then carries 184 x more signal:
+# the noise jitter of a bin falls from +-5.6 dB to about +-0.45 dB, so the detection
+# thresholds below can sit a few dB above the noise instead of 11-20 dB.
+#
+# It includes the combined sweep (one hackrf_sweep over every band, never
+# restarted): a long FFT takes a moment to set up, which cycle mode would pay at
+# every band switch.  Stack it LAST:
+#   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site.yaml --overlay config/integrate.yaml
+# or:  sudo bash deploy/pi/use_profile.sh site integrate
+#
+# NOT yet run on the Pi.  The thresholds come from simulation
+# (scripts/sensitivity.py); real air has interference the model does not.  Before
+# trusting it: follow "Integrate mode: first test" in the README (CPU check, a
+# no-drone recording, then a drone).  If hackrf_sweep cannot keep up on the Pi,
+# use fft_bin_hz 4445 (4500-point FFT, half the load, ~1.5 dB less gain).
+rf:
+  sweep_mode: combined
+  hackrf:
+    fft_bin_hz: 2470            # hackrf_sweep -w: 8100-point FFT = 405 us of every 410 us block
+  fhss:
+    threshold_db: 3.0           # was 11-12: a bin's noise now moves +-0.45 dB, not +-5.6 dB
+    min_isolation_db: 2.5       # a hop must stand this far above the rest of its capture slice
+    reject_slice_edge: true     # the edge of a (now smooth) wide signal is not a hop
+    window_s: 3.0               # as in combined.yaml: ~20 sweeps/s per band
+    raster: true                # measure each hop's centre: ExpressLRS (x.4 MHz) is not Bluetooth (whole MHz)
+  vtx:
+    threshold_db: 1.5           # was 3-4
+    max_flatness_db: 3.0
+  burst:
+    threshold_db: 6.0           # was 20
+  sparse:
+    threshold_db: 8.0           # was 15
+  link:
+    lit_db: 1.0                 # one sweep: bin lit 1 dB above the floor (8 dB in snapshot mode)
+    narrow_min_db: 8.0          # "5/10 MHz link" needs 8 dB when lit, so its edges can be measured (14 dB)
