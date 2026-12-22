@@ -46,3 +46,10 @@ def test_busy_wifi_type_video_link_on_2g4_is_red_only_in_site3():
     assert off["first_red_s"] is None and "RF:WLINK:2.4" not in off["keys"], off
     quiet = sensitivity.run("snapshot", "noise24", seconds=34.0, overlays=["config/site3.yaml"])
     assert quiet["keys"] == []
+
+
+def test_link_that_changes_channel_keeps_the_alarm_on_in_site3():
+    assert LinkParams().band_fill_min == 0.0                      # off unless a profile asks for it
+    assert _cfg("pi.yaml", "site3.yaml")["rf"]["link"]["band_fill_min"] >= 0.4
+    on = sensitivity.run("snapshot", "hop24", 20.0, seconds=50.0, overlays=["config/site3.yaml"])
+    assert on["first_red_s"] is not None and on["first_red_s"] < 15 and on["red_share"] >= 0.6, on

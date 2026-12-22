@@ -64,7 +64,7 @@ PROFILES = {
     "snapshot": ["config/site.yaml", "config/combined.yaml"],     # snapshot receiver + LINK detector
     "integrate": ["config/site.yaml", "config/integrate.yaml"],   # long-FFT receiver + LINK detector
 }
-DRONES = {"elrs24": "2.4", "flysky24": "2.4", "dji24": "2.4", "video24": "2.4", "dji58": "5.8", "ofdm20": "5.8", "fpv58": "5.8",
+DRONES = {"elrs24": "2.4", "flysky24": "2.4", "dji24": "2.4", "video24": "2.4", "hop24": "2.4", "dji58": "5.8", "ofdm20": "5.8", "fpv58": "5.8",
           "sparse58": "5.8"}
 BACKGROUNDS = {"noise24": "2.4", "noise58": "5.8", "wifi24": "2.4", "btgap24": "2.4", "beacon24": "2.4",
                "wifi58": "5.8"}
@@ -128,6 +128,10 @@ def emitters(scenario: str, level: float, rng: np.random.Generator, horizon: flo
     elif scenario == "video24":
         # Wi-Fi-type video link (hunt 22 Dec 2026: 2445-2476 MHz, busy); burst timing assumed.
         em.append(sp.Emitter(sp.periodic(2461.0, 4e-3, 0.35, start_s=T_ON), 18.0, level, span_mhz=(2450, 2472)))
+    elif scenario == "hop24":
+        # 20 MHz link that keeps changing channel and so fills the band (field test 22 Dec 2026).
+        em.append(sp.Emitter(sp.hopper(np.array([2412.0, 2432.0, 2452.0, 2472.0]), 4e-3, 3e-3, rng, start_s=T_ON),
+                             18.0, level, span_mhz=(2401, 2483)))
     elif scenario == "dji58":
         em.append(sp.Emitter(sp.periodic(5760.5, 2.4e-3, 0.5 / 2.4, start_s=T_ON), 9.0, level, span_mhz=(5755, 5766)))
     elif scenario == "ofdm20":

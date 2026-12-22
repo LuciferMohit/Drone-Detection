@@ -40,7 +40,13 @@ rf:
   vtx:
     threshold_db: 3.0
   link:
-    wide_low_min_rate: 0.10     # 2.4 GHz: a wide block lit in >= 10 % of sweeps is reported
+    # 2.4 GHz, field test of 22 Dec 2026 (site laptop, hotspot on channel 6 next to the antenna):
+    #   drones off           at most 31 % of the band busy (lit in >= 10 % of sweeps)
+    #   ideaForge link on    78-98 % of the band busy: its 20 MHz channel moves every few
+    #                        seconds, so single blocks came and went and so did the alarm
+    wide_low_min_rate: 0.10     # a wide block lit in >= 10 % of sweeps is reported
+    band_fill_min: 0.5          # >= half of the band busy (lit in >= 15 % of sweeps): a link that changes channel
+    band_fill_rate: 0.15        # 0.10 also fired on busy Wi-Fi + Bluetooth in the recordings of 20 Dec
 
 engine:
   rf_hold_s: 10.0               # three bands: a band is away for several seconds between visits

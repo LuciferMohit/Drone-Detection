@@ -224,6 +224,15 @@ class LinkParams:
     # video link is busy all the time (hunt 22 Dec 2026: 2445-2476 MHz); a hotspot
     # that only beacons or is lightly used stays far below it.
     wide_low_min_rate: float = 0.0
+    # A link that changes channel every few seconds fills the band instead of drawing one
+    # block: its blocks overlap, have no quiet shoulders and are rejected one by one
+    # (field test 22 Dec 2026: 20 MHz channels hopping over 2400-2500 MHz, each part of
+    # the band lit in 15-45 % of sweeps; the alarm came and went).  When at least
+    # band_fill_min of the band is lit in band_fill_rate of the sweeps, that is reported
+    # as one "wide" link for the whole band.  One hotspot covers at most 40 of the
+    # 85 MHz; several busy networks together can reach it.  0 = off.
+    band_fill_min: float = 0.0
+    band_fill_rate: float = 0.10
 
 
 def _params_from(cls, d: Optional[dict]):
@@ -424,6 +433,8 @@ class BandClassifier:
         self._link_db = np.zeros(band.num_bins)        # sum of its level (dB over the floor) in those sweeps
         self._link_next = 0.0
         self._link_tracks: list[dict[str, Any]] = []
+        self._fill_count = 0
+        self.last_fill = 0.0
         # Burst-link state: (timestamp, slots hit) per sweep, and recent carriers (t, MHz).
         self._burst_hist: deque[tuple[float, frozenset]] = deque()
         self._carrier_seen: deque[tuple[float, float]] = deque()
@@ -705,6 +716,24 @@ class BandClassifier:
         ref = np.max(np.lib.stride_tricks.sliding_window_view(ref, 2 * w + 1), axis=1)
         rate = np.where(np.nan_to_num(lvl, nan=-np.inf) >= ref - lp.skirt_db, rate, 0.0)
         tracks, out = [], []
+        if lp.band_fill_min > 0:
+            busy = rate >= lp.band_fill_rate
+            self.last_fill = fill = float(np.count_nonzero(busy)) / max(1, rate.size)
+            self._fill_count = self._fill_count + 1 if fill >= lp.band_fill_min else 0
+            if self._fill_count >= lp.confirm_evals:
+                idx = np.flatnonzero(busy)
+                f_lo, f_hi = float(self.freqs[idx[0]]), float(self.freqs[idx[-1]])
+                cur = p[busy]
+                out.append(RFDetection(
+                    kind="LINK", band=self.band.name,
+                    center_mhz=float((self.band.start_mhz + self.band.stop_mhz) / 2),
+                    bandwidth_mhz=float(idx.size * bw),
+                    peak_dbm=float(np.nanmax(cur)) if np.any(np.isfinite(cur)) else float("nan"),
+                    timestamp=now,
+                    details={"width_mhz": round(idx.size * bw, 1), "wide": True, "band_fill": round(fill, 2),
+                             "duty_cycle": round(float(np.median(rate[busy])), 2), "window_sweeps": n,
+                             "span_mhz": [round(f_lo, 1), round(f_hi, 1)]},
+                ))
         for lo, hi, top in self._link_blocks(rate):
             width = (hi - lo + 1) * bw
             center = float((self.freqs[lo] + self.freqs[hi]) / 2)

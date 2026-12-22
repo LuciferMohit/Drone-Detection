@@ -264,6 +264,12 @@ class DetectorEngine:
                    else "Digital drone link (5/10 MHz OFDM, not Wi-Fi)")
             label = (f"{d.center_mhz:.1f} MHz ({d.bandwidth_mhz:.1f} MHz wide, "
                      f"{d.details.get('duty_cycle', 0):.0%} of sweeps)")
+            if d.details.get("band_fill"):
+                span = d.details.get("span_mhz") or [d.center_mhz, d.center_mhz]
+                key = f"RF:WLINK:{d.band}:BAND"
+                typ = "Digital link that changes channel (busy across the whole band)"
+                label = (f"{span[0]:.0f}-{span[1]:.0f} MHz ({d.details['band_fill']:.0%} of the band busy, "
+                         f"{d.details.get('duty_cycle', 0):.0%} of sweeps)")
         else:
             # Bucket by 5 MHz so a single VTX keeps one key.
             key = f"RF:VTX:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
