@@ -69,7 +69,7 @@ Only use it where no Bluetooth or other 2.4 GHz gadget is in range — those wil
 ```bash
 sudo bash deploy/pi/use_profile.sh site            # 2.4 + 5.8 GHz, recording on (2.4 GHz hopper = amber)
 sudo bash deploy/pi/use_profile.sh site5g          # 5.1 + 5.8 GHz, Wi-Fi adapter on 2.4 GHz
-sudo bash deploy/pi/use_profile.sh site3           # 2.4 + 5.1 + 5.8 GHz together (see below)
+sudo bash deploy/pi/use_profile.sh site3           # 2.4 + 5.8 GHz together, 5.1 GHz can be switched on (see below)
 sudo bash deploy/pi/use_profile.sh site combined   # same bands, ONE never-stopping hackrf_sweep (no blind time)
 sudo bash deploy/pi/use_profile.sh home
 ```
@@ -84,7 +84,9 @@ traffic near the unit looks the same and will sound the buzzer: use it only wher
 off. On the recordings of 20-21 Dec it fired twice: on the midday 10 MHz link and on an unexplained
 busy signal at 2452-2472 MHz (20 Dec, 14:04-14:10). On the hunt recording of the drone itself it is
 red 5-6 s after calibration. `site3` always uses the combined sweep (band by band, 2.4 GHz gets too
-few sweeps for this rule); that sweep mode has not yet been run on the Pi.
+few sweeps for this rule). Single 2.4 GHz blocks and the whole-band signal are amber until they last
+(`engine.persist`). **5.1 GHz is switched off** since 22 Dec 2026 (`enabled: false` in the profile): the
+Sanjay link cannot be seen until that word is removed.
 
 To find where an unknown drone transmits (the HackRF is used by this script alone):
 ```bash
@@ -166,7 +168,9 @@ internet access for it. Turn off key expiry for the Pi in the Tailscale admin pa
 recordings, the detection and mark logs, and hunt results. Recording goes on: the running file is
 closed (so it is complete) and the next one starts at once. What was downloaded is remembered per
 file in `recordings/.downloaded.json`, so it survives a restart and a wrong clock. A transfer that
-breaks off is offered again in full; **LAST ONE AGAIN** repeats the previous download and
+breaks off is offered again in full. **LAST 30 MIN** sends only the files written in the last 30 minutes
+(a new file starts every 10 minutes, so it holds up to 40) and does not count as a download;
+**LAST ONE AGAIN** repeats the previous download and
 **EVERYTHING** sends all that is still on the unit. With an access token set, log in first. The
 `wifi_frames_*.pcap` files are left out, because they contain names and addresses of nearby devices.
 Script: `curl -X POST -H "Authorization: Bearer $DRONE_DETECTOR_TOKEN" -d which=new -OJ http://<pi>:8080/api/recordings`.

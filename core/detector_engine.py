@@ -76,37 +76,60 @@ class DetectionFilter(Protocol):
 
 
 class _PersistGroup:
-    """Detections that stay amber until one of them was seen in ``min_seconds`` of the last
-    ``window_s`` seconds (sightings below ``min_duty`` do not count); then the group is red
-    until all of them are lost."""
+    """Detections that stay amber until they were seen in ``min_seconds`` of the last
+    ``window_s`` seconds (sightings below ``min_duty``, ``min_width_mhz`` or ``min_fill`` do not
+    count); then they are red until lost.  With ``match_mhz`` only sightings within that distance count together, so several
+    short signals on different channels do not add up to one that lasts."""
 
     def __init__(self, cfg: dict[str, Any]):
         self.prefixes = tuple(cfg["key_prefixes"])
         self.except_keys = frozenset(cfg.get("except_keys") or ())
         self.window_s = float(cfg.get("window_s", 15.0))
         self.min_s = int(cfg.get("min_seconds", 12))
-        self.min_duty = float(cfg.get("min_duty", 0.0))
-        self._secs: deque[int] = deque()       # whole seconds with a sighting
-        self.ok = False
+        self.least = {"duty_cycle": float(cfg.get("min_duty", 0.0)), "width_mhz": float(cfg.get("min_width_mhz", 0.0)),
+                      "band_fill": float(cfg.get("min_fill", 0.0))}
+        self.match_mhz = float(cfg["match_mhz"]) if cfg.get("match_mhz") else None
+        self._seen: deque[tuple[int, float]] = deque()      # (whole second, centre) of each sighting
+        self._ok: dict[str, float] = {}                     # confirmed key -> centre it was confirmed at
 
     def covers(self, key: str) -> bool:
         return key.startswith(self.prefixes) and key not in self.except_keys
 
     def reset(self) -> None:
-        self._secs.clear()
-        self.ok = False
+        self._seen.clear()
+        self._ok.clear()
+
+    def _near(self, a: float, b: float) -> bool:
+        return self.match_mhz is None or abs(a - b) <= self.match_mhz
+
+    def _origin(self, ev: DetectionEvent) -> Optional[float]:
+        if ev.key in self._ok:
+            return self._ok[ev.key]
+        centre = float(ev.details.get("center_mhz") or 0.0)
+        return next((c for c in self._ok.values() if self._near(c, centre)), None)
+
+    def confirmed(self, ev: DetectionEvent) -> bool:
+        return self._origin(ev) is not None
+
+    def forget_lost(self, active: Any) -> None:
+        for k in [k for k in self._ok if k not in active]:
+            del self._ok[k]
 
     def seen(self, ev: DetectionEvent) -> bool:
-        if self.min_duty and float(ev.details.get("duty_cycle") or 0.0) < self.min_duty:
+        """Count a sighting; True when it is the one that confirms its signal."""
+        origin = self._origin(ev)
+        if origin is not None:
+            self._ok[ev.key] = origin                       # the same signal under a neighbouring key
+        if any(float(ev.details.get(k) or 0.0) < v for k, v in self.least.items() if v):
             return False
-        t = int(ev.last_seen)
-        if not self._secs or t > self._secs[-1]:
-            self._secs.append(t)
-        while self._secs and self._secs[0] <= t - self.window_s:
-            self._secs.popleft()
-        if self.ok or len(self._secs) < self.min_s:
+        t, centre = int(ev.last_seen), float(ev.details.get("center_mhz") or 0.0)
+        if (t, centre) not in self._seen:
+            self._seen.append((t, centre))
+        while self._seen and self._seen[0][0] <= t - self.window_s:
+            self._seen.popleft()
+        if origin is not None or len({s for s, c in self._seen if self._near(c, centre)}) < self.min_s:
             return False
-        self.ok = True
+        self._ok[ev.key] = centre
         return True
 
 
@@ -354,7 +377,7 @@ class DetectorEngine:
         if ev.key.startswith(self.weak_key_prefixes):
             return True
         groups = self._persist_groups(ev.key)
-        return bool(groups) and not any(g.ok for g in groups)
+        return bool(groups) and not any(g.confirmed(ev) for g in groups)
 
     def _persist_groups(self, key: str) -> list["_PersistGroup"]:
         """The rules for this key; meeting ONE of them is enough."""
@@ -365,14 +388,14 @@ class DetectorEngine:
             g.reset()
 
     def _persist_seen(self, ev: DetectionEvent) -> bool:
-        """Count one sighting; True when it is the one that makes its group last long enough."""
+        """Count one sighting; True when it is the one that confirms its signal."""
         groups = self._persist_groups(ev.key)
         if not groups or self._friendly_reason(ev):
             return False
         return any([g.seen(ev) for g in groups])        # a list: every rule counts the sighting
 
     def _persist_confirm(self) -> None:
-        """A group has lasted: its active amber detections become red."""
+        """A signal has lasted: its active amber detections become red."""
         for ev in list(self.active.values()):
             if (self._persist_groups(ev.key) and not self.is_friendly(ev) and not self.is_weak(ev)
                     and ev.details.get("indicator") == "weak"):
@@ -508,8 +531,7 @@ class DetectorEngine:
             self.history.appendleft({"t": now, "event": "LOST", **ev.to_dict(now)})
             self._emit("lost", ev)
         for g in self.persist:
-            if g.ok and not any(g.covers(k) for k in self.active):
-                g.ok = False
+            g.forget_lost(self.active)
         self._settle_level()
 
     # ------------------------------------------------------------------ #

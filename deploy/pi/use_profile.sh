@@ -3,7 +3,7 @@
 #
 #     sudo bash deploy/pi/use_profile.sh site     # field site: hoppers + analog FPV = RED, recording on
 #     sudo bash deploy/pi/use_profile.sh site5g   # test: HackRF on 5.1 + 5.8 GHz only, Wi-Fi adapter on 2.4
-#     sudo bash deploy/pi/use_profile.sh site3    # 2.4 + 5.1 + 5.8 GHz: Sanjay (5.1), FPV (5.8), busy 2.4 GHz video links
+#     sudo bash deploy/pi/use_profile.sh site3    # 2.4 + 5.8 GHz: FPV (5.8), busy 2.4 GHz video links (5.1 GHz is off in the file)
 #     sudo bash deploy/pi/use_profile.sh home     # normal: hoppers = amber, recording off
 #     sudo bash deploy/pi/use_profile.sh site combined   # any profile + one never-stopping sweep over all its bands
 #     sudo bash deploy/pi/use_profile.sh site integrate  # any profile + combined sweep + long-FFT receiver (config/integrate.yaml)

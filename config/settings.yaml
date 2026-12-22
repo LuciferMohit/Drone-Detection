@@ -26,6 +26,7 @@ rf:
   record_raw_dir: recordings
   record_raw_gzip: true
   record_max_file_mb: 50        # start a new file after this size
+  record_max_file_min: 10       # ... or after this many minutes (0 = by size only)
   record_max_total_mb: 1024     # delete oldest recordings above this total
   bands:
     # link: digital drone link found in the time-averaged spectrum - see rf.link below.

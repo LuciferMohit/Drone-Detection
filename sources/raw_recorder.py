@@ -7,7 +7,8 @@ classifiers against real drones.
 
 Safety for a Raspberry Pi SD card:
 
-* a file is closed and a new one started once it reaches ``max_file_mb``;
+* a file is closed and a new one started once it reaches ``max_file_mb`` or, if set,
+  ``max_file_min`` minutes (short files make "the last 30 minutes" a small download);
 * whenever the directory's ``raw_sweep_*`` files exceed ``max_total_mb`` the
   oldest *closed* files are deleted (checked every few MB and on every
   rotation), so the recorder can never fill the card;
@@ -54,7 +55,8 @@ def raw_files(directory: str | os.PathLike) -> list[Path]:
 class RawSweepRecorder:
     def __init__(self, directory: str | os.PathLike, max_file_mb: float = 50.0,
                  max_total_mb: float = 1024.0, gzip_output: bool = True,
-                 flush_s: float = 2.0, check_every_mb: float = 1.0):
+                 flush_s: float = 2.0, check_every_mb: float = 1.0,
+                 max_file_min: float = 0.0):
         if max_file_mb <= 0 or max_total_mb <= 0:
             raise ValueError("record_max_file_mb and record_max_total_mb must be > 0")
         if max_file_mb > max_total_mb:
@@ -62,6 +64,7 @@ class RawSweepRecorder:
         self.directory = Path(directory)
         self.max_file_bytes = int(max_file_mb * MB)
         self.max_total_bytes = int(max_total_mb * MB)
+        self.max_file_s = float(max_file_min) * 60.0        # 0 = by size only
         self.gzip_output = gzip_output
         self.flush_s = flush_s
         self.check_every_bytes = max(1, int(check_every_mb * MB))
@@ -71,6 +74,7 @@ class RawSweepRecorder:
         self.current: Optional[Path] = None
         self._since_check = 0
         self._last_flush = 0.0
+        self._opened = 0.0
         self.lines = 0
         self.first_line_epoch: Optional[float] = None   # wall clock of the current file's first line
         self.files_written = 0
@@ -127,7 +131,7 @@ class RawSweepRecorder:
                 if now - self._last_flush >= self.flush_s:
                     self._out.flush()
                     self._last_flush = now
-                if self._file_size() >= self.max_file_bytes:
+                if self._file_size() >= self.max_file_bytes or 0 < self.max_file_s <= now - self._opened:
                     self._close()
                     self._open_new()
                 elif self._since_check >= self.check_every_bytes:
@@ -182,7 +186,7 @@ class RawSweepRecorder:
         self.first_line_epoch = None
         self.files_written += 1
         self._since_check = 0
-        self._last_flush = time.monotonic()
+        self._last_flush = self._opened = time.monotonic()
         self.last_error = None
         owner = _owner()
         if owner:

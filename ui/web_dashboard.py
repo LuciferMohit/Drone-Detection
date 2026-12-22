@@ -15,7 +15,7 @@ Endpoints::
     POST /api/mute          toggle buzzer/relay mute            |  DRONE_DETECTOR_TOKEN
     POST /api/record        toggle raw sweep recording          |  is set
     POST /api/recordings    download recordings, logs and hunts as one tar; form field  |
-                            ``which``: new (since the last download) | last | all       /
+                            ``which``: new (since the last download) | recent | last | all
     POST /api/mark          operator time mark {"label": ...} - open, like the read-only GETs,
                             so the person flying on site can tap it without the token
     POST /api/whitelist     add a friendly drone: {"key": <detection>} or {"kind", "value"}
@@ -263,6 +263,7 @@ button.wl{padding:3px 9px;font-size:11px;min-height:0}
 </div>
 <form class="row" id="dlrow" method="post" action="/api/recordings" aria-label="Download recordings" hidden>
 <button class="ctl" id="dl" name="which" value="new">DOWNLOAD NEW RECORDINGS</button>
+<button class="ctl" id="dlrecent" name="which" value="recent" title="The recordings of the last 30 minutes (whole files, so a little more). Does not count as downloaded.">LAST 30 MIN</button>
 <button class="ctl" id="dllast" name="which" value="last" title="The same files as in the last download, in case it got lost">LAST ONE AGAIN</button>
 <button class="ctl" name="which" value="all" title="Every recording still on this unit">EVERYTHING</button>
 <span class="label" id="dlmsg"></span></form>
@@ -316,6 +317,7 @@ async function poll(){
  const D=s.downloads;$('dlrow').hidden=!D;
  if(D){$('dl').textContent='DOWNLOAD NEW RECORDINGS'+(D.new_files?' ('+(D.new_mb||'under 0.1')+' MB)':'');
   if(D.busy)$('dlrow').querySelectorAll('button').forEach(b=>b.disabled=true);
+  $('dlrecent').textContent='LAST 30 MIN'+(D.recent_files?' ('+(D.recent_mb||'under 0.1')+' MB)':'');if(!D.recent_files)$('dlrecent').disabled=true;
   if(!D.new_files)$('dl').disabled=true;if(!D.last_files)$('dllast').disabled=true;
   $('dlmsg').textContent=D.busy?'download running…':D.last_at?'last download '+new Date(D.last_at*1000).toLocaleString():'nothing downloaded yet'}
  $('auth').innerHTML=!a.required?'':locked?'🔒 controls locked · <a href="/login">log in</a>'

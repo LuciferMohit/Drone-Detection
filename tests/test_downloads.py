@@ -7,6 +7,7 @@ import io
 import os
 import tarfile
 import threading
+import time
 
 import pytest
 
@@ -158,6 +159,7 @@ def test_dashboard_download_needs_the_token_and_streams_the_tar(unit, dash_facto
     with tarfile.open(fileobj=io.BytesIO(body)) as t:
         assert any(m.name.startswith("recordings/raw_sweep_") for m in t)
     assert req(d, "POST", "/api/recordings", auth, "which=new")[0] == 409          # nothing new
+    assert req(d, "POST", "/api/recordings", auth, "which=recent")[0] == 200
     assert req(d, "POST", "/api/recordings", auth, "which=last")[0] == 200
     assert req(d, "POST", "/api/recordings", auth, "which=x")[0] == 400
 
@@ -171,3 +173,30 @@ def test_next_request_waits_until_the_finished_download_is_noted(unit):
     t.start()
     assert s.open("new") is None                                  # noted by then: nothing new, not "busy"
     t.join()
+
+
+def test_last_30_minutes_leaves_the_counter_alone(unit):
+    rec, d = unit
+    s = store(unit)
+    old = d / "recordings/raw_sweep_20261222_100000.csv.gz"
+    old.write_bytes(gzip.compress(b"old"))
+    os.utime(old, (time.time() - 31 * 60,) * 2)
+    rec.write_line(LINE + ", now")
+    got = fetch(s, "recent")
+    assert len(recordings(got)) == 1 and f"recordings/{old.name}" not in got
+    assert "now" in gzip.decompress(got[recordings(got)[0]]).decode()
+    after = s.summary()
+    assert after["last_at"] is None and after["last_files"] == 0 and after["recent_files"] >= 1
+    assert len(recordings(fetch(s, "new"))) == 2                  # both are still new
+
+
+def test_new_file_after_the_set_minutes(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("sources.raw_recorder.time.monotonic", lambda: now[0])
+    rec = RawSweepRecorder(tmp_path, max_file_min=10)
+    rec.start()
+    for t in (0, 599, 600, 601):
+        now[0] = 1000.0 + t
+        rec.write_line(str(t))
+    rec.stop()
+    assert [gzip.decompress(p.read_bytes()).split() for p in raw_files(tmp_path)] == [[b"0", b"599", b"600"], [b"601"]]

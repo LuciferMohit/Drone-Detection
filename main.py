@@ -103,6 +103,7 @@ def build_recorder(cfg: dict[str, Any]):
     return RawSweepRecorder(resolve_path(str(rf.get("record_raw_dir", "recordings"))),
                             max_file_mb=float(rf.get("record_max_file_mb", 50)),
                             max_total_mb=float(rf.get("record_max_total_mb", 1024)),
+                            max_file_min=float(rf.get("record_max_file_min", 10)),
                             gzip_output=bool(rf.get("record_raw_gzip", True)))
 
 

@@ -28,7 +28,9 @@ from typing import Any, BinaryIO, Callable, Optional
 from sources.raw_recorder import MB, _owner, raw_files
 
 STATE_NAME = ".downloaded.json"
-KINDS = ("new", "last", "all")
+KINDS = ("new", "recent", "last", "all")
+RECENT_S = 30 * 60                       # "recent": written to within this time; not remembered as downloaded
+REMEMBERED = ("new", "all")
 CHUNK = 256 * 1024
 
 
@@ -132,10 +134,20 @@ class RecordingDownloads:
                 pass
         return out
 
+    @staticmethod
+    def _mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
     def _pick(self, kind: str) -> dict[str, tuple[Path, int]]:
         files = self._files()
         if kind == "all":
             return files
+        if kind == "recent":                                # whole files, so it starts a bit earlier
+            since = time.time() - RECENT_S
+            return {k: v for k, v in files.items() if self._mtime(v[0]) >= since}
         if kind == "last":
             return {k: v for k, v in files.items() if k in self._state["last"]}
         return {k: v for k, v in files.items() if self._state["files"].get(k) != v[1]}
@@ -146,10 +158,12 @@ class RecordingDownloads:
         with self._lock:
             now = self._clock()
             if self._cached is None or now - self._cached_at >= self.cache_s:
-                new = self._pick("new")
+                new, recent = self._pick("new"), self._pick("recent")
                 self._cached = {
                     "new_files": len(new), "new_mb": round(sum(n for _, n in new.values()) / MB, 1),
                     "new_recordings": sum(k.startswith("recordings/") for k in new),
+                    "recent_files": len(recent),
+                    "recent_mb": round(sum(n for _, n in recent.values()) / MB, 1),
                     "last_files": len(self._pick("last")), "last_at": self._state["last_at"]}
                 self._cached_at = now
             return {**self._cached, "busy": self._running.locked()}
@@ -183,7 +197,7 @@ class RecordingDownloads:
         """Close the bundle; remember its files if all of it was sent."""
         bundle.close()
         try:
-            if sent and kind != "last":
+            if sent and kind in REMEMBERED:
                 with self._lock:
                     present = self._files()
                     known = {k: v for k, v in self._state["files"].items() if k in present}
