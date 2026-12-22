@@ -233,6 +233,13 @@ class LinkParams:
     # 85 MHz; several busy networks together can reach it.  0 = off.
     band_fill_min: float = 0.0
     band_fill_rate: float = 0.10
+    # A 20/40 MHz link never lights the whole band in ONE sweep; interference or a receiver
+    # overload does.  Field, 22 Dec 2026: >= 60 % of the band lit at once in under 3 % of the
+    # sweeps with the ideaForge near, in over 70 % during an 8 s disturbance without a drone.
+    # Such sweeps do not count towards a link.  When they are at least band_full_share of the
+    # window they are reported as their own kind (key "...:FULL").
+    band_full_min: float = 0.6
+    band_full_share: float = 0.25
 
 
 def _params_from(cls, d: Optional[dict]):
@@ -427,13 +434,14 @@ class BandClassifier:
         self._sp_cnt = np.zeros(self._sp_nlines, dtype=int)   # ... on the line or a neighbour
         self._sp_total = 0                                     # narrow bursts + lines under wide bursts, in the window
         # Link state: per sweep (t, counted mask, level when counted, observed mask); running sums.
-        self._link_hist: deque[tuple[float, np.ndarray, np.ndarray, np.ndarray]] = deque()
+        self._link_hist: deque[tuple[float, np.ndarray, np.ndarray, np.ndarray, bool]] = deque()
         self._link_cnt = np.zeros(band.num_bins)       # sweeps in which the bin was in a wide lit run
         self._link_obs = np.zeros(band.num_bins)       # sweeps in which the bin was observed
         self._link_db = np.zeros(band.num_bins)        # sum of its level (dB over the floor) in those sweeps
         self._link_next = 0.0
         self._link_tracks: list[dict[str, Any]] = []
         self._fill_count = 0
+        self._full_count = 0
         self.last_fill = 0.0
         # Burst-link state: (timestamp, slots hit) per sweep, and recent carriers (t, MHz).
         self._burst_hist: deque[tuple[float, frozenset]] = deque()
@@ -689,13 +697,17 @@ class BandClassifier:
             if e - s >= n_run or (at_edge and e - s >= n_edge):
                 seg = ex[s:e]
                 wide[s:e] = seg >= float(np.max(seg)) - lp.skirt_db
+        full = (lp.band_fill_min > 0
+                and np.count_nonzero(lit) >= lp.band_full_min * max(1, np.count_nonzero(obs)))
+        if full:
+            wide[:] = False
         level = np.where(wide, ex, 0.0)
-        self._link_hist.append((now, wide, level, obs))
+        self._link_hist.append((now, wide, level, obs, full))
         self._link_cnt += wide
         self._link_db += level
         self._link_obs += obs
         while self._link_hist and self._link_hist[0][0] < now - lp.window_s:
-            _, w0, l0, o0 = self._link_hist.popleft()
+            _, w0, l0, o0, _ = self._link_hist.popleft()
             self._link_cnt -= w0
             self._link_db -= l0
             self._link_obs -= o0
@@ -717,6 +729,17 @@ class BandClassifier:
         rate = np.where(np.nan_to_num(lvl, nan=-np.inf) >= ref - lp.skirt_db, rate, 0.0)
         tracks, out = [], []
         if lp.band_fill_min > 0:
+            share = sum(h[4] for h in self._link_hist) / n
+            self._full_count = self._full_count + 1 if share >= lp.band_full_share else 0
+            if self._full_count >= lp.confirm_evals:
+                out.append(RFDetection(
+                    kind="LINK", band=self.band.name,
+                    center_mhz=float((self.band.start_mhz + self.band.stop_mhz) / 2),
+                    bandwidth_mhz=float(self.band.stop_mhz - self.band.start_mhz),
+                    peak_dbm=float(np.nanmax(p)) if np.any(np.isfinite(p)) else float("nan"), timestamp=now,
+                    details={"width_mhz": round(float(self.band.stop_mhz - self.band.start_mhz), 1), "wide": True,
+                             "band_full": round(share, 2), "duty_cycle": round(share, 2), "window_sweeps": n},
+                ))
             busy = rate >= lp.band_fill_rate
             self.last_fill = fill = float(np.count_nonzero(busy)) / max(1, rate.size)
             self._fill_count = self._fill_count + 1 if fill >= lp.band_fill_min else 0

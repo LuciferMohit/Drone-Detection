@@ -6,8 +6,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core.detector_engine import STATE_ALERT  # noqa: E402
+import numpy as np  # noqa: E402
+
+from core.models import RFDetection, SweepFrame  # noqa: E402
 from core.rf_classifier import LinkParams  # noqa: E402
-from main import build_bands, deep_merge, load_config  # noqa: E402
+from main import build_bands, build_engine, deep_merge, load_config  # noqa: E402
 from scripts import sensitivity  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,7 +45,7 @@ def test_wide_block_rule_is_off_everywhere_else():
 
 def test_busy_wifi_type_video_link_on_2g4_is_red_only_in_site3():
     on = sensitivity.run("snapshot", "video24", 20.0, seconds=34.0, overlays=["config/site3.yaml"])
-    assert on["first_red_s"] is not None and on["first_red_s"] < 10 and "RF:WLINK:2.4" in on["keys"], on
+    assert on["first_red_s"] is not None and on["first_red_s"] < 20 and "RF:WLINK:2.4" in on["keys"], on   # ~5 s + engine.persist
     off = sensitivity.run("snapshot", "video24", 20.0, seconds=34.0)
     assert off["first_red_s"] is None and "RF:WLINK:2.4" not in off["keys"], off
     quiet = sensitivity.run("snapshot", "noise24", seconds=34.0, overlays=["config/site3.yaml"])
@@ -53,3 +57,109 @@ def test_link_that_changes_channel_keeps_the_alarm_on_in_site3():
     assert _cfg("pi.yaml", "site3.yaml")["rf"]["link"]["band_fill_min"] >= 0.4
     on = sensitivity.run("snapshot", "hop24", 20.0, seconds=50.0, overlays=["config/site3.yaml"])
     assert on["first_red_s"] is not None and on["first_red_s"] < 15 and on["red_share"] >= 0.6, on
+
+
+class _Sink:
+    def __init__(self): self.calls = []
+    def on_detection(self, ev): self.calls.append("red")
+    def on_possible(self, ev): self.calls.append("amber")
+    def on_downgrade(self): self.calls.append("downgrade")
+    def on_clear(self): self.calls.append("clear")
+
+
+def _engine():
+    eng = build_engine(_cfg("pi.yaml", "site3.yaml"), build_bands(_cfg("pi.yaml", "site3.yaml")))
+    eng.start()
+    sink = _Sink()
+    eng.sinks.append(sink)
+    return eng, sink
+
+
+def _feed(eng, seconds, start, centre=2437.0, fill=None, duty=0.15):
+    """One 2.4 GHz link report per second at the given seconds after ``start``."""
+    last = 0
+    for s in seconds:
+        for q in range(last, s):
+            eng.tick(start + q)
+        t, last = start + s, s
+        eng._upsert(eng._rf_to_event(RFDetection(
+            kind="LINK", band="2.4", center_mhz=centre, bandwidth_mhz=20.0, peak_dbm=-50.0, timestamp=t,
+            details={"wide": True, "duty_cycle": duty, **({"band_fill": fill} if fill else {})})))
+        eng.tick(t)
+
+
+def test_short_hotspot_bursts_on_2g4_do_not_sound_the_buzzer_in_site3():
+    # Seconds of the sightings in the field log of 22 Dec 2026, 18:49:39-18:59:34, no drone near.
+    eng, sink = _engine()
+    log = [0, *range(43, 50), 65, 74, 75, 76, 77, 156, 157, 177, 181, 182, 321, 322, 483, 484, 534, 535, 584, 585]
+    _feed(eng, log, 1_000_000.0)
+    assert "amber" in sink.calls and "red" not in sink.calls, sink.calls
+
+
+def test_2g4_block_that_lasts_is_red_once_and_stays_red():
+    eng, sink = _engine()
+    _feed(eng, range(0, 11), 1_000_000.0)
+    assert "red" not in sink.calls
+    # ... also when its centre wanders into another 5 MHz key
+    _feed(eng, range(0, 40), 1_000_011.0, centre=2443.0)
+    assert sink.calls.count("red") >= 1 and "downgrade" not in sink.calls and "clear" not in sink.calls
+    assert eng.state == STATE_ALERT
+    eng.tick(1_000_075.0)
+    assert sink.calls[-1] == "clear"
+    _feed(eng, [0], 1_000_100.0)
+    assert sink.calls[-1] == "amber"                 # starts from the beginning after it was lost
+
+
+def test_whole_band_link_is_red_at_once_in_site3():
+    eng, sink = _engine()
+    _feed(eng, [0], 1_000_000.0, fill=0.8)
+    assert sink.calls == ["red"]
+
+
+def test_confirmed_alarm_is_logged_as_confirmed(tmp_path):
+    import csv
+    from alerts.csv_logger import CSVDetectionLogger
+    eng, _ = _engine()
+    eng.listeners.append(CSVDetectionLogger(str(tmp_path)))
+    _feed(eng, range(0, 26), 1_000_000.0)
+    eng.tick(1_000_060.0)
+    rows = [r["event"] for f in tmp_path.glob("*.csv") for r in csv.DictReader(open(f))]
+    assert rows == ["DETECTED", "CONFIRMED", "LOST"]
+
+
+def test_busy_block_is_confirmed_sooner_than_a_thin_one():
+    def first_red(duty):
+        eng, sink = _engine()
+        for s in range(40):
+            _feed(eng, [0], 1_000_000.0 + s, duty=duty)
+            if "red" in sink.calls:
+                return s
+    assert first_red(0.30) == 11                     # 12 of 15 s
+    assert first_red(0.19) == 21                     # 22 of 25 s: DJI-type link on 2.4 GHz
+
+
+def test_dji_type_link_on_2g4_still_sounds_in_site3():
+    r = sensitivity.run("snapshot", "dji24", 20.0, seconds=50.0, overlays=["config/site3.yaml"])
+    assert r["first_red_s"] is not None and r["first_red_s"] < 32, r
+
+
+def test_analog_fpv_on_5g8_is_red_within_seconds_in_site3():
+    r = sensitivity.run("snapshot", "fpv58", 20.0, seconds=34.0, overlays=["config/site3.yaml"])
+    assert r["first_red_s"] is not None and r["first_red_s"] < 6 and r["red_share"] > 0.8, r
+
+
+def test_whole_band_at_once_is_not_taken_for_a_link():
+    """Field, 22 Dec 2026, 19:02:38: 8 s with the whole 2.4 GHz band raised in the same sweeps."""
+    cfg = _cfg("pi.yaml", "site3.yaml")
+    eng, sink = _engine()
+    band = next(b for b in build_bands(cfg) if b.name == "2.4")
+    rng, keys, t = np.random.default_rng(3), set(), 1_000_000.0
+    eng.listeners.append(lambda kind, ev: keys.add(ev.key))
+    for i in range(int(40 * 16)):
+        t += 1 / 16
+        p = rng.normal(-70.0, 2.0, band.num_bins)
+        if 20 <= i / 16 < 28 and i % 4:
+            p += 25.0
+        eng.process_sweep(SweepFrame(band=band, timestamp=t, powers_dbm=p))
+    assert "RF:WLINK:2.4:FULL" in keys and "RF:WLINK:2.4:BAND" not in keys, keys
+    assert "red" not in sink.calls

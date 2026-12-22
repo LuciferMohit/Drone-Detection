@@ -95,7 +95,7 @@ class CSVDetectionLogger:
         d = ev.details
         row = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "event": "DETECTED" if kind == "detected" else "LOST",
+            "event": kind.upper(),          # DETECTED, CONFIRMED (amber -> red) or LOST
             "source": ev.source, "type": ev.type, "freq": ev.freq_label,
             "rssi_dbm": "" if ev.rssi_dbm is None else round(float(ev.rssi_dbm), 1),
             "first_seen": datetime.fromtimestamp(ev.first_seen, timezone.utc).isoformat(),

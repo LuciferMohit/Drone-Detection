@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Optional
 
@@ -29,6 +30,7 @@ sys.path.insert(0, ROOT)
 
 from alerts.base import AlertSink, MultiSink  # noqa: E402
 from alerts.desktop_alert import DesktopAlert  # noqa: E402
+from core.background import BackgroundWriter, BufferedLines  # noqa: E402
 from core.detector_engine import DetectorEngine  # noqa: E402
 from core.models import BandConfig  # noqa: E402
 from sources.base import RFSource, WiFiSource  # noqa: E402
@@ -140,6 +142,7 @@ def build_engine(cfg: dict[str, Any], bands: Optional[list[BandConfig]] = None) 
         rf_enabled=bool(cfg["rf"].get("enabled", True)),
         wifi_enabled=bool(cfg["wifi"].get("enabled", True)),
         weak_key_prefixes=eng.get("weak_key_prefixes"),
+        persist=eng.get("persist"),
     )
 
 
@@ -162,14 +165,19 @@ class App:
             from alerts.gpio_alert import gpio_alert_from_config
             sinks.append(gpio_alert_from_config(g))
         self.alert = MultiSink(sinks)
+        self.log_writer: Optional[BackgroundWriter] = None
         self.engine.sinks.append(self.alert)
         log = cfg.get("logging", {})
         if log.get("csv", True):
             from alerts.csv_logger import CSVDetectionLogger
-            self.engine.listeners.append(CSVDetectionLogger(
+            csv_log = CSVDetectionLogger(
                 resolve_path(str(log.get("directory", "logs"))),
-                max_days=log.get("max_days", 30), max_total_mb=log.get("max_total_mb", 256)))
+                max_days=log.get("max_days", 30), max_total_mb=log.get("max_total_mb", 256))
+            self.log_writer = BackgroundWriter(lambda item: csv_log(*item), max_items=10_000, name="log")
+            self.engine.listeners.append(lambda kind, ev: self.log_writer.put(
+                (kind, replace(ev, details=dict(ev.details)))))
         self.recorder = build_recorder(cfg)
+        self.recorder_input = BufferedLines(self.recorder) if self.recorder is not None else None
         # Wi-Fi counterpart of the sweep recorder (management frames -> pcap); it
         # starts and stops together with the raw sweep recording.
         self.wifi_recorder = None
@@ -220,7 +228,7 @@ class App:
             return None
         from sources.hackrf_live import HackRFLive
         src = HackRFLive(self.bands, **hackrf_kwargs(self.cfg))
-        src.recorder = self.recorder
+        src.recorder = self.recorder_input      # returns at once: a slow disk must not stop the sweeps
         return src
 
     def _make_wifi(self) -> list[WiFiSource]:
@@ -391,6 +399,7 @@ class App:
         if self.wifi_recorder is not None and self.wifi_recorder.recording:
             self.wifi_recorder.stop()
         if self.recorder is not None and self.recorder.recording:
+            self.recorder_input.writer.drain()
             self.recorder.stop()
             print("[record] raw recording stopped", flush=True)
 
@@ -599,6 +608,8 @@ class App:
     def shutdown(self) -> None:
         self.stop()
         self.stop_recording()
+        if self.log_writer is not None:
+            self.log_writer.drain()
         self.alert.close()
 
 

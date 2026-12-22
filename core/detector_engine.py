@@ -75,6 +75,41 @@ class DetectionFilter(Protocol):
     def allow(self, event: DetectionEvent) -> bool: ...
 
 
+class _PersistGroup:
+    """Detections that stay amber until one of them was seen in ``min_seconds`` of the last
+    ``window_s`` seconds (sightings below ``min_duty`` do not count); then the group is red
+    until all of them are lost."""
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.prefixes = tuple(cfg["key_prefixes"])
+        self.except_keys = frozenset(cfg.get("except_keys") or ())
+        self.window_s = float(cfg.get("window_s", 15.0))
+        self.min_s = int(cfg.get("min_seconds", 12))
+        self.min_duty = float(cfg.get("min_duty", 0.0))
+        self._secs: deque[int] = deque()       # whole seconds with a sighting
+        self.ok = False
+
+    def covers(self, key: str) -> bool:
+        return key.startswith(self.prefixes) and key not in self.except_keys
+
+    def reset(self) -> None:
+        self._secs.clear()
+        self.ok = False
+
+    def seen(self, ev: DetectionEvent) -> bool:
+        if self.min_duty and float(ev.details.get("duty_cycle") or 0.0) < self.min_duty:
+            return False
+        t = int(ev.last_seen)
+        if not self._secs or t > self._secs[-1]:
+            self._secs.append(t)
+        while self._secs and self._secs[0] <= t - self.window_s:
+            self._secs.popleft()
+        if self.ok or len(self._secs) < self.min_s:
+            return False
+        self.ok = True
+        return True
+
+
 class DetectorEngine:
     def __init__(
         self,
@@ -86,6 +121,7 @@ class DetectorEngine:
         rf_enabled: bool = True,
         wifi_enabled: bool = True,
         weak_key_prefixes: Optional[tuple[str, ...] | list[str]] = None,
+        persist: Optional[list[dict[str, Any]]] = None,
     ):
         self.rf = RFClassifier(bands, rf_params)
         wifi_params = wifi_params or {}
@@ -99,6 +135,8 @@ class DetectorEngine:
         self.wifi_enabled = wifi_enabled
         self.weak_key_prefixes = tuple(DEFAULT_WEAK_KEY_PREFIXES if weak_key_prefixes is None
                                        else weak_key_prefixes)
+        # Detections that must LAST before they sound the alarm (config engine.persist).
+        self.persist = [_PersistGroup(g) for g in (persist or [])]
 
         self.sinks: list[AlertSinkLike] = []
         self.filters: list[DetectionFilter] = []   # whitelist hook (Phase 2)
@@ -121,6 +159,7 @@ class DetectorEngine:
         with self._lock:
             self.rf.reset()
             self.active.clear()
+            self._persist_reset()
             self._level = LEVEL_CLEAR
 
     def start(self) -> None:
@@ -192,6 +231,7 @@ class DetectorEngine:
         with self._lock:
             now = self._last_ts if now is None else now
             self.rf.reset_baseline()
+            self._persist_reset()
             for key in [k for k, ev in self.active.items() if ev.source == "RF"]:
                 ev = self.active.pop(key)
                 self.history.appendleft({"t": now, "event": "LOST", **ev.to_dict(now)})
@@ -264,7 +304,11 @@ class DetectorEngine:
                    else "Digital drone link (5/10 MHz OFDM, not Wi-Fi)")
             label = (f"{d.center_mhz:.1f} MHz ({d.bandwidth_mhz:.1f} MHz wide, "
                      f"{d.details.get('duty_cycle', 0):.0%} of sweeps)")
-            if d.details.get("band_fill"):
+            if d.details.get("band_full"):
+                key = f"RF:WLINK:{d.band}:FULL"
+                typ = "Whole band busy at once (interference, or a transmitter right at the antenna)"
+                label = f"{d.band} GHz band ({d.details['band_full']:.0%} of sweeps)"
+            elif d.details.get("band_fill"):
                 span = d.details.get("span_mhz") or [d.center_mhz, d.center_mhz]
                 key = f"RF:WLINK:{d.band}:BAND"
                 typ = "Digital link that changes channel (busy across the whole band)"
@@ -307,7 +351,37 @@ class DetectorEngine:
     # State machine
     # ------------------------------------------------------------------ #
     def is_weak(self, ev: DetectionEvent) -> bool:
-        return ev.key.startswith(self.weak_key_prefixes)
+        if ev.key.startswith(self.weak_key_prefixes):
+            return True
+        groups = self._persist_groups(ev.key)
+        return bool(groups) and not any(g.ok for g in groups)
+
+    def _persist_groups(self, key: str) -> list["_PersistGroup"]:
+        """The rules for this key; meeting ONE of them is enough."""
+        return [g for g in self.persist if g.covers(key)]
+
+    def _persist_reset(self) -> None:
+        for g in self.persist:
+            g.reset()
+
+    def _persist_seen(self, ev: DetectionEvent) -> bool:
+        """Count one sighting; True when it is the one that makes its group last long enough."""
+        groups = self._persist_groups(ev.key)
+        if not groups or self._friendly_reason(ev):
+            return False
+        return any([g.seen(ev) for g in groups])        # a list: every rule counts the sighting
+
+    def _persist_confirm(self) -> None:
+        """A group has lasted: its active amber detections become red."""
+        for ev in list(self.active.values()):
+            if (self._persist_groups(ev.key) and not self.is_friendly(ev) and not self.is_weak(ev)
+                    and ev.details.get("indicator") == "weak"):
+                ev.details["indicator"] = "strong"
+                self.history.appendleft({"t": self._last_ts or ev.last_seen, "event": "CONFIRMED",
+                                         **ev.to_dict(ev.last_seen)})
+                self._alarm_new_threat(ev)
+                self._emit("confirmed", ev)
+        self._level = max(self._level, self._level_of())
 
     @staticmethod
     def is_friendly(ev: DetectionEvent) -> bool:
@@ -388,6 +462,7 @@ class DetectorEngine:
         for f in self.filters:
             if not f.allow(ev):
                 return None
+        lasted = self._persist_seen(ev)
         cur = self.active.get(ev.key)
         if cur is not None:
             cur.last_seen = max(cur.last_seen, ev.last_seen)
@@ -404,6 +479,8 @@ class DetectorEngine:
                 self._alarm_new_threat(cur)
             if bool(reason) != was:
                 self._settle_level()
+            if lasted:
+                self._persist_confirm()
             return cur
         weak = self.is_weak(ev)
         ev.details["indicator"] = "weak" if weak else "strong"
@@ -414,6 +491,8 @@ class DetectorEngine:
         if not self.is_friendly(ev):
             self._alarm_new_threat(ev)
         self._emit("detected", ev)
+        if lasted:
+            self._persist_confirm()
         return ev
 
     def _tick_locked(self, now: float) -> None:
@@ -428,6 +507,9 @@ class DetectorEngine:
             ev = self.active.pop(k)
             self.history.appendleft({"t": now, "event": "LOST", **ev.to_dict(now)})
             self._emit("lost", ev)
+        for g in self.persist:
+            if g.ok and not any(g.covers(k) for k in self.active):
+                g.ok = False
         self._settle_level()
 
     # ------------------------------------------------------------------ #
