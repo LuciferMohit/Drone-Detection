@@ -1,0 +1,47 @@
+# Field-site profile "three bands": the HackRF watches 2.4, 5.1 and 5.8 GHz.
+#
+# Why (field tests 20-22 Dec 2026):
+#  - the Sanjay quad's link is seen near 5225 MHz (5.1 GHz band), not on 2.4 / 5.8;
+#  - analog FPV video is on 5.8 GHz;
+#  - the drone hunted on 22 Dec has a busy Wi-Fi-type link on 2.4 GHz
+#    (2445-2476 MHz, confirmed by the hunt tool: gone with the drone off).
+# No two-band profile covers all three.
+#
+#   .venv/bin/python main.py --overlay config/pi.yaml --overlay config/site3.yaml
+# or switch the service:   sudo bash deploy/pi/use_profile.sh site3
+#
+# It uses the COMBINED sweep (one never-stopping hackrf_sweep over the three bands, a
+# sweep of each band every ~31 ms).  Band by band, 2.4 GHz would get 60 sweeps every
+# ~6 s: replaying the hunt recording of 22 Dec with that timing, the 2.4 GHz link was
+# reported once in 200 s; with the combined timing, 6 s after calibration and ~90 % of
+# the time.  The combined sweep has not yet run on the Pi: check on the dashboard that
+# all three bands count sweeps and that "stalls" stays at 0.
+#
+# RED + buzzer: everything that is red in "site" and "site5g", plus a BUSY wide block on
+# 2.4 GHz (rf.link.wide_low_min_rate).  A phone hotspot or router that carries a lot of
+# traffic close to the unit looks the same and will also sound the buzzer: keep the
+# hotspot off, or on a cable.  A hotspot that only idles stays below the limit.
+# AMBER only: a 2.4 GHz frequency hopper (Bluetooth looks the same), 5.1 GHz wideband
+# video (never tested on a real link), a phone asking for a drone network name.
+
+rf:
+  record_raw_enabled: true
+  record_max_total_mb: 8192
+  sweep_mode: combined          # see above; sweeps_per_band is unused
+  bands:                        # replaces the whole list (lists are not merged)
+    - { name: "2.4", start_mhz: 2400, stop_mhz: 2485, fhss: true, vtx: false, link: true }
+    - { name: "5.1", start_mhz: 5150, stop_mhz: 5250, fhss: false, vtx: true, burst: true, link: true }
+    - { name: "5.8", start_mhz: 5645, stop_mhz: 5945, fhss: true, vtx: true, burst: true, link: true, sparse: true }
+  carrier:
+    window_sweeps: 20
+  fhss:
+    threshold_db: 11.0
+    window_s: 3.0               # as in combined.yaml: the window holds ~100 sweeps of the band
+  vtx:
+    threshold_db: 3.0
+  link:
+    wide_low_min_rate: 0.10     # 2.4 GHz: a wide block lit in >= 10 % of sweeps is reported
+
+engine:
+  rf_hold_s: 10.0               # three bands: a band is away for several seconds between visits
+  weak_key_prefixes: ["RF:FHSS:2.4", "WIFI:PROBE:", "RF:VTX:5.1:"]

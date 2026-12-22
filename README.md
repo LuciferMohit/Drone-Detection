@@ -69,11 +69,22 @@ Only use it where no Bluetooth or other 2.4 GHz gadget is in range — those wil
 ```bash
 sudo bash deploy/pi/use_profile.sh site            # 2.4 + 5.8 GHz, recording on (2.4 GHz hopper = amber)
 sudo bash deploy/pi/use_profile.sh site5g          # 5.1 + 5.8 GHz, Wi-Fi adapter on 2.4 GHz
+sudo bash deploy/pi/use_profile.sh site3           # 2.4 + 5.1 + 5.8 GHz together (see below)
 sudo bash deploy/pi/use_profile.sh site combined   # same bands, ONE never-stopping hackrf_sweep (no blind time)
 sudo bash deploy/pi/use_profile.sh home
 ```
 `combined` (`config/combined.yaml`, `rf.sweep_mode: combined`) puts every band in every sweep instead
 of dwelling on one band at a time; it is new and not yet field-tested.
+
+`site3` (`config/site3.yaml`) exists because no two-band profile covers what the field tests found:
+the Sanjay link near 5225 MHz (5.1 GHz), analog FPV on 5.8 GHz, and a drone with a busy Wi-Fi-type
+link on 2.4 GHz (2445-2476 MHz, hunt of 22 Dec 2026). It also reports a wide block on 2.4 GHz as
+**red** when it is lit in at least 10 % of sweeps (`rf.link.wide_low_min_rate`). Wi-Fi that carries
+traffic near the unit looks the same and will sound the buzzer: use it only where the hotspot is
+off. On the recordings of 20-21 Dec it fired twice: on the midday 10 MHz link and on an unexplained
+busy signal at 2452-2472 MHz (20 Dec, 14:04-14:10). On the hunt recording of the drone itself it is
+red 5-6 s after calibration. `site3` always uses the combined sweep (band by band, 2.4 GHz gets too
+few sweeps for this rule); that sweep mode has not yet been run on the Pi.
 
 To find where an unknown drone transmits (the HackRF is used by this script alone):
 ```bash

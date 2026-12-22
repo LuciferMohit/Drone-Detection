@@ -219,6 +219,11 @@ class LinkParams:
     # this frequency: on 2.4 GHz such a block is Wi-Fi nearly every time, so reporting
     # it would keep the banner amber wherever there is a hotspot.  0 = report everywhere.
     wide_from_mhz: float = 3000.0
+    # Exception for a quiet site: below wide_from_mhz a wide block is still reported when
+    # it is lit in at least this share of sweeps (0 = never).  A drone's Wi-Fi-type
+    # video link is busy all the time (hunt 22 Dec 2026: 2445-2476 MHz); a hotspot
+    # that only beacons or is lightly used stays far below it.
+    wide_low_min_rate: float = 0.0
 
 
 def _params_from(cls, d: Optional[dict]):
@@ -719,7 +724,8 @@ class BandClassifier:
             narrow_count = (prev["narrow"] if prev else 0) + 1 if narrow else 0
             tracks.append({"center": center, "width": width, "count": count, "narrow": narrow_count})
             if narrow_count < lp.confirm_evals and self.band.start_mhz < lp.wide_from_mhz:
-                continue
+                if not (lp.wide_low_min_rate > 0 and top >= lp.wide_low_min_rate):
+                    continue
             if count >= lp.confirm_evals:
                 cur = p[lo: hi + 1]
                 out.append(RFDetection(

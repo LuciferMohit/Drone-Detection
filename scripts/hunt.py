@@ -387,6 +387,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if a.yes:
             time.sleep(a.wait_s)
         else:
+            try:                                 # a key pressed during the long wait must not answer this prompt
+                import termios
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)
+            except Exception:                    # noqa: BLE001 - not a terminal
+                pass
             input("    press Enter when done ... ")
 
     hunt = Hunt(a, Sweeper(a.binary, a.lna, a.vga, a.amp, a.bin_hz), ask, lambda s: print(s, flush=True))
