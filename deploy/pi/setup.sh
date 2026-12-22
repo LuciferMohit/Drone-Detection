@@ -177,5 +177,6 @@ Checklist in docs/HARDWARE_PI.md.  Useful commands:
     sudo systemctl restart drone-detector # after changing config/*.yaml
     sudo systemctl edit --full drone-detector   # switch to the site-test ExecStart line
 Dashboard: http://$(hostname -I 2>/dev/null | awk '{print $1}'):8080
+One fixed link that works from anywhere:  sudo bash deploy/pi/enable_remote_dashboard.sh
 Access token for the control buttons:  sudo cat $ENV_FILE
 EOF

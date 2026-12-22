@@ -14,6 +14,8 @@ Endpoints::
     POST /api/recalibrate   re-learn the RF noise floor (~8 s)  |  dashboard.auth_token /
     POST /api/mute          toggle buzzer/relay mute            |  DRONE_DETECTOR_TOKEN
     POST /api/record        toggle raw sweep recording          |  is set
+    POST /api/recordings    download recordings, logs and hunts as one tar; form field  |
+                            ``which``: new (since the last download) | last | all       /
     POST /api/mark          operator time mark {"label": ...} - open, like the read-only GETs,
                             so the person flying on site can tap it without the token
     POST /api/whitelist     add a friendly drone: {"key": <detection>} or {"kind", "value"}
@@ -39,12 +41,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional, Protocol
 from urllib.parse import parse_qs
 
+from core.downloads import Busy
+
 TOKEN_ENV = "DRONE_DETECTOR_TOKEN"
+DOWNLOAD_STALL_S = 60.0
 COOKIE = "dd_session"
 MAX_FORM_BYTES = 4096
 
 
 class DashboardController(Protocol):
+    downloads: Any                       # core.downloads.RecordingDownloads
+
     def status(self) -> dict[str, Any]: ...
     def health(self) -> dict[str, Any]: ...
     def spectrum(self) -> dict[str, Any]: ...
@@ -254,6 +261,11 @@ button.wl{padding:3px 9px;font-size:11px;min-height:0}
 <button class="ctl" id="rec" onclick="post('record')" hidden>START RECORDING</button>
 <span id="auth"></span>
 </div>
+<form class="row" id="dlrow" method="post" action="/api/recordings" aria-label="Download recordings" hidden>
+<button class="ctl" id="dl" name="which" value="new">DOWNLOAD NEW RECORDINGS</button>
+<button class="ctl" id="dllast" name="which" value="last" title="The same files as in the last download, in case it got lost">LAST ONE AGAIN</button>
+<button class="ctl" name="which" value="all" title="Every recording still on this unit">EVERYTHING</button>
+<span class="label" id="dlmsg"></span></form>
 <div id="policy"></div>
 <section><h2>Active detections</h2><div class="tw"><table>
 <thead><tr><th>Source</th><th>Type</th><th>Freq / Channel</th><th>Strength</th><th>Last seen</th><th>Hits</th><th></th></tr></thead>
@@ -301,6 +313,11 @@ async function poll(){
  if(rc){rb.className='ctl'+(rc.recording?' rec':'');rb.textContent=rc.recording?'● STOP RECORDING':'START RECORDING'}
  const a=s.auth||{};locked=!!(a.required&&!a.ok);
  document.querySelectorAll('button.ctl,button.wl').forEach(b=>b.disabled=locked);
+ const D=s.downloads;$('dlrow').hidden=!D;
+ if(D){$('dl').textContent='DOWNLOAD NEW RECORDINGS'+(D.new_files?' ('+(D.new_mb||'under 0.1')+' MB)':'');
+  if(D.busy)$('dlrow').querySelectorAll('button').forEach(b=>b.disabled=true);
+  if(!D.new_files)$('dl').disabled=true;if(!D.last_files)$('dllast').disabled=true;
+  $('dlmsg').textContent=D.busy?'download running…':D.last_at?'last download '+new Date(D.last_at*1000).toLocaleString():'nothing downloaded yet'}
  $('auth').innerHTML=!a.required?'':locked?'🔒 controls locked · <a href="/login">log in</a>'
    :'🔓 <form method="post" action="/logout" style="display:inline"><button>log out</button></form>';
  const h=s.health||{},sens=s.sensors||[],en=s.sensors_enabled||{};
@@ -506,6 +523,8 @@ def make_handler(ctrl: DashboardController, auth: DashboardAuth):
                 else:
                     code, out = ctrl.whitelist_add(payload)
                     self._json(out, code)
+            elif path == "/api/recordings":
+                self._send_recordings((parse_qs(body.decode("utf-8", "replace")).get("which") or ["new"])[0])
             elif path == "/api/record":
                 rec = ctrl.toggle_recording()
                 self._json({"ok": rec is not None, "recording": rec} if rec is not None
@@ -530,6 +549,39 @@ def make_handler(ctrl: DashboardController, auth: DashboardAuth):
                 return
             code, out = ctrl.whitelist_remove(payload)
             self._json(out, code)
+
+        def _send_recordings(self, which: str) -> None:
+            """Stream the bundle.  It counts as downloaded only if all of it was sent."""
+            store = ctrl.downloads
+            try:
+                bundle = store.open(which)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Busy as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+                return
+            if bundle is None:
+                self._json({"ok": False, "error": "nothing to download"}, 409)
+                return
+            sent = False
+            try:
+                self.connection.settimeout(DOWNLOAD_STALL_S)     # a vanished phone must not block the next try
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-tar")
+                self.send_header("Content-Length", str(bundle.length))
+                self.send_header("Content-Disposition", f'attachment; filename="{bundle.name}"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                bundle.write_to(self.wfile)
+                self.wfile.flush()
+                sent = True
+            except OSError as exc:
+                self.close_connection = True
+                print(f"[download] not completed, will be offered again: {exc}", flush=True)
+            finally:
+                store.finish(bundle, which, sent)
 
     return Handler
 

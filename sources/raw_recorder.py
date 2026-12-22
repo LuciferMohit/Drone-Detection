@@ -94,6 +94,20 @@ class RawSweepRecorder:
         with self._lock:
             self._close()
 
+    def rotate(self) -> None:
+        """Close the running file and go on in a new one, so the closed one is complete
+        and can be downloaded.  Nothing is lost: ``write_line`` waits on the same lock."""
+        with self._lock:
+            if self._out is None or self.first_line_epoch is None:      # off, or still empty
+                return
+            self._close()
+            try:
+                self._open_new()
+            except OSError as exc:
+                self.last_error = f"raw recording stopped: {exc}"
+                print(f"[record] {self.last_error}", flush=True)
+                self._close()
+
     def write_line(self, line: str) -> None:
         """Record one ``hackrf_sweep`` stdout line.  Never raises (recording must
         not take detection down); errors are reported via ``status()``."""

@@ -149,6 +149,28 @@ SameSite=Strict); scripts send `Authorization: Bearer <token>`, e.g.
 The app warns at startup if the dashboard listens on the network without a token. On the Pi,
 `deploy/pi/setup.sh` creates a random token in `/etc/drone-detector.env` (`sudo cat` it to log in).
 
+### One fixed dashboard link, from anywhere
+On the same Wi-Fi the Pi always answers at `http://<its hostname>.local:8080`. For one link that also
+works from another place, and on whatever Wi-Fi, hotspot, tethering or Ethernet the Pi is using:
+```bash
+sudo bash deploy/pi/enable_remote_dashboard.sh          # once; prints a login link, then the dashboard link
+bash deploy/pi/enable_remote_dashboard.sh --show        # print the dashboard link again
+```
+It uses [Tailscale](https://tailscale.com), a private network between your own devices: the link opens only
+on phones and laptops that have the Tailscale app and are signed in to the same account. The Pi needs
+internet access for it. Turn off key expiry for the Pi in the Tailscale admin page, or the link stops after
+180 days. The free plan is for non-commercial use.
+
+### Downloading recordings from the dashboard
+**DOWNLOAD NEW RECORDINGS** saves one `.tar` with everything since the last download: raw sweep
+recordings, the detection and mark logs, and hunt results. Recording goes on: the running file is
+closed (so it is complete) and the next one starts at once. What was downloaded is remembered per
+file in `recordings/.downloaded.json`, so it survives a restart and a wrong clock. A transfer that
+breaks off is offered again in full; **LAST ONE AGAIN** repeats the previous download and
+**EVERYTHING** sends all that is still on the unit. With an access token set, log in first. The
+`wifi_frames_*.pcap` files are left out, because they contain names and addresses of nearby devices.
+Script: `curl -X POST -H "Authorization: Bearer $DRONE_DETECTOR_TOKEN" -d which=new -OJ http://<pi>:8080/api/recordings`.
+
 ### Friendly drones (whitelist)
 Your own drones can be whitelisted so they don't set off the alarm: press **Whitelist** next to a detection
 (Wi-Fi drones are added by Remote ID serial, MAC or SSID; a 5.8 GHz video link by an RF mask of ±15 MHz

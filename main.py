@@ -180,6 +180,10 @@ class App:
                 rec_dir, max_total_mb=float(cfg["wifi"].get("record_max_total_mb", 512)))
         self._marks_lock = threading.Lock()
         self.log_dir = resolve_path(str(log.get("directory", "logs")))
+        from core.downloads import RecordingDownloads
+        self.downloads = RecordingDownloads(
+            resolve_path(str(cfg["rf"].get("record_raw_dir", "recordings"))), self.log_dir,
+            resolve_path("hunt"), recorder=self.recorder)
         from core.whitelist import Whitelist, WhitelistFilter
         wl = cfg.get("whitelist", {}) or {}
         self.whitelist_half_width = float(wl.get("rf_mask_half_width_mhz", 15.0))
@@ -587,6 +591,7 @@ class App:
         snap["uptime_s"] = round(time.monotonic() - self._created, 0)
         snap["policy"] = self.alarm_policy()
         snap["sensors_enabled"] = {"rf": self.rf_enabled, "wifi": self.wifi_enabled}
+        snap["downloads"] = self.downloads.summary()
         snap.update({"muted": self.alert.muted, "recording": rec, "health": health,
                      "errors": list(self.errors) + warnings, "sensors": sensors})
         return snap
