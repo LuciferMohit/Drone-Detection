@@ -134,6 +134,7 @@ def test_busy_block_is_confirmed_sooner_than_a_thin_one():
             _feed(eng, [0], 1_000_000.0 + s, duty=duty)
             if "red" in sink.calls:
                 return s
+    assert first_red(0.40) == 3                      # 4 of 6 s: ideaForge link staying on one channel
     assert first_red(0.30) == 11                     # 12 of 15 s
     assert first_red(0.19) == 21                     # 22 of 25 s: DJI-type link on 2.4 GHz
 

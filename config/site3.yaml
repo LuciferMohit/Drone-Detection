@@ -59,6 +59,10 @@ engine:
     # A busier block is confirmed sooner; a DJI-type link (~19 %) needs the longer rule.
     # The ideaForge link is reported by the whole-band rule instead ("...:BAND", in > 95 % of
     # the seconds with the drone on) and is red at once.
+    # Wi-Fi-wide blocks only: the ideaForge link staying on one channel was busy in 36-49 %
+    # (hunt capture, 22 Dec 2026).  With narrow blocks included, background alarmed more.
+    - { key_prefixes: ["RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND", "RF:WLINK:2.4:FULL"],
+        window_s: 6.0, min_seconds: 4, min_duty: 0.35 }
     - { key_prefixes: ["RF:LINK:2.4:", "RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND"],
         window_s: 15.0, min_seconds: 12, min_duty: 0.25 }
     - { key_prefixes: ["RF:LINK:2.4:", "RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND"],
