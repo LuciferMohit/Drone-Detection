@@ -54,6 +54,10 @@ rf:
     #                        seconds, so single blocks came and went and so did the alarm
     wide_low_min_rate: 0.10     # a wide block lit in >= 10 % of sweeps is reported
     band_fill_min: 0.5          # >= half of the band busy (lit in >= 15 % of sweeps): a link that changes channel
+    # ideaForge further away (23 Dec 2026): blocks that stay a few seconds on a channel and move on.
+    # Three channels away from Wi-Fi 1 / 6 / 11 within 20 s = "RF:HOPLINK:2.4", red at once.  With the
+    # rules below alone the buzzer came 2 min late.  5.7 h of recordings without a drone: no report.
+    hop_window_s: 20.0
     band_fill_rate: 0.15        # 0.10 also fired on busy Wi-Fi + Bluetooth in the recordings of 20 Dec
 
 engine:

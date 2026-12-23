@@ -323,6 +323,11 @@ class DetectorEngine:
             key = f"RF:RCLINK:{d.band}"
             typ = "RC control link (ExpressLRS type, not Bluetooth)"
             label = f"{lo:.0f}-{hi:.0f} MHz"
+        elif d.kind == "HOPLINK":
+            lo, hi = d.details["span_mhz"]
+            key = f"RF:HOPLINK:{d.band}"
+            typ = "Digital link that keeps changing channel (ideaForge type)"
+            label = f"{lo:.0f}-{hi:.0f} MHz ({len(d.details['places_mhz'])} channels)"
         elif d.kind == "CARRIER":
             key = f"RF:CARRIER:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
             typ = "Persistent carrier (possible analog FPV)"

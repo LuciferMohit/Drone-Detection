@@ -121,6 +121,10 @@ Three detectors came with it (the first two also work in the normal snapshot mod
   in a few percent of sweeps while the band is otherwise quiet → `RF:SPARSE:` (red in the site
   profiles). On the 20 Dec recordings it catches all three evening episodes of the 5912.5 / 5938.5 MHz
   bursts (12–26 s after they start; one of three before), with no hit in the no-drone time.
+* **Channel-changing link** (`rf.link.hop_window_s`, `clean` and `crowded` profiles) — a 2.4 GHz digital link that stays
+  a few seconds on a channel and moves on never lasts long enough for the waiting rules. Blocks at three or more
+  places away from Wi-Fi channels 1/6/11 within 20 s → `RF:HOPLINK:2.4` (red at once). Field, 23 Dec 2026, ideaForge flown
+  towards the detector: buzzer 15 s after its first signal instead of 2 min.
 * **Channel raster** (integrate mode only) — the centre of every hop is measured to ~0.05 MHz.
   Bluetooth sits on whole MHz; ExpressLRS sits on 2400.4 + k MHz. A hopper that agrees on a raster
   that is not whole MHz is reported as `RF:RCLINK:` — red, where a plain 2.4 GHz hopper is amber.

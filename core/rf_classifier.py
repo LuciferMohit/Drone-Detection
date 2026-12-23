@@ -204,6 +204,17 @@ class LinkParams:
     window_s: float = 8.0
     eval_every_s: float = 1.0
     min_sweeps: int = 40
+    # A 2.4 GHz link that keeps changing channel (ideaForge, 23 Dec 2026: 10-20 MHz blocks that
+    # stay a few seconds at 2412, 2432, 2447, 2472, 2482 ... MHz, so no single block lasts).
+    # Reported as HOPLINK when blocks were seen at hop_min_places places, hop_apart_mhz or more
+    # apart, within hop_window_s.  Places on Wi-Fi channel 1, 6 or 11 do not count: several
+    # networks together would look the same.  0 = off; a profile switches it on.
+    hop_window_s: float = 0.0
+    hop_min_places: int = 3
+    hop_min_seconds: int = 6            # ... with a block in at least this many of the seconds
+    hop_apart_mhz: float = 8.0
+    hop_wifi_centres_mhz: tuple = (2412.0, 2437.0, 2462.0)
+    hop_wifi_within_mhz: float = 5.0
     lit_db: float = 8.0                 # one sweep: a bin is lit above median + this
     min_run_mhz: float = 2.0            # a wide run: this many MHz lit together ...
     edge_run_mhz: float = 1.0           # ... or this many when it touches the edge of its capture slice
@@ -451,6 +462,7 @@ class BandClassifier:
         self._link_db = np.zeros(band.num_bins)        # sum of its level (dB over the floor) in those sweeps
         self._link_next = 0.0
         self._link_tracks: list[dict[str, Any]] = []
+        self._link_places: deque[tuple[float, float]] = deque()     # (t, centre) of the blocks reported
         self._fill_count = 0
         self._full_count = 0
         self.last_fill = 0.0
@@ -552,7 +564,12 @@ class BandClassifier:
             if det:
                 out.append(det)
         if self.band.link:
-            out.extend(self._link(frame, p))
+            links = self._link(frame, p)
+            out.extend(links)
+            if links and self.lp.hop_window_s > 0 and self.band.start_mhz < self.lp.wide_from_mhz:
+                det = self._hop_link(links)
+                if det:
+                    out.append(det)
         self.baseline.update_ema(p, fhss_mask | vtx_mask | burst_mask)
         return out
 
@@ -807,6 +824,27 @@ class BandClassifier:
                 ))
         self._link_tracks = tracks
         return out
+
+    def _hop_link(self, links: list[RFDetection]) -> Optional[RFDetection]:
+        """Blocks at several places within a short time: a link that changes channel."""
+        lp, now, seen = self.lp, links[0].timestamp, self._link_places
+        seen.extend((now, d.center_mhz) for d in links if "band_fill" not in d.details and "band_full" not in d.details)
+        while seen and seen[0][0] <= now - lp.hop_window_s:
+            seen.popleft()
+        if len({int(t) for t, _ in seen}) < lp.hop_min_seconds:
+            return None
+        places: list[float] = []
+        for mhz in sorted(m for _, m in seen):
+            if min(abs(mhz - w) for w in lp.hop_wifi_centres_mhz) <= lp.hop_wifi_within_mhz:
+                continue
+            if not places or mhz - places[-1] >= lp.hop_apart_mhz:
+                places.append(mhz)
+        if len(places) < lp.hop_min_places:
+            return None
+        lo, hi = min(m for _, m in seen), max(m for _, m in seen)
+        return RFDetection(kind="HOPLINK", band=self.band.name, center_mhz=(lo + hi) / 2, bandwidth_mhz=hi - lo,
+                           peak_dbm=max(d.peak_dbm for d in links), timestamp=now,
+                           details={"span_mhz": [round(lo, 1), round(hi, 1)], "places_mhz": [round(m) for m in places]})
 
     def _link_blocks(self, rate: np.ndarray) -> list[tuple[int, int, float]]:
         """Blocks in the occupancy ``rate`` with a flat top and quiet shoulders:
