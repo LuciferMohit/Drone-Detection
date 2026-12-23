@@ -53,6 +53,9 @@ class SweepFrame:
     timestamp: float
     powers_dbm: np.ndarray
     sweep_index: int = 0
+    # Lone narrow spikes, measured finer than the grid: (centre MHz, dB above the rest of its
+    # 5 MHz slice).  Filled in by sources/hackrf_csv.py; used to tell an RC link from Bluetooth.
+    spikes: list[tuple[float, float]] = field(default_factory=list)
 
     @property
     def freqs_mhz(self) -> np.ndarray:
@@ -79,7 +82,7 @@ class WiFiHit:
 class RFDetection:
     """Raw output of the RF classifier for one sweep."""
 
-    kind: str                         # "FHSS", "VTX", "CARRIER", "BURST", "SPARSE" or "LINK"
+    kind: str                         # "FHSS", "RCLINK", "VTX", "CARRIER", "BURST", "SPARSE" or "LINK"
     band: str
     center_mhz: float
     bandwidth_mhz: float

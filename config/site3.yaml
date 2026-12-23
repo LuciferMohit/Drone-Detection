@@ -23,7 +23,8 @@
 # 2.4 GHz (rf.link.wide_low_min_rate) that LASTS (engine.persist, below).  A phone hotspot or
 # router that carries a lot of traffic without a break close to the unit looks the same and will
 # also sound the buzzer: keep downloads off it, or use a cable.  Short bursts stay amber.
-# AMBER only: a 2.4 GHz frequency hopper (Bluetooth looks the same), 5.1 GHz wideband
+# An ExpressLRS-type controller (hops between Bluetooth's channels) is red too.
+# AMBER only: any other 2.4 GHz frequency hopper (Bluetooth looks the same), 5.1 GHz wideband
 # video (never tested on a real link), a phone asking for a drone network name.
 
 profile_name: clean area      # shown on the dashboard
@@ -41,6 +42,9 @@ rf:
   fhss:
     threshold_db: 11.0
     window_s: 3.0               # as in combined.yaml: the window holds ~100 sweeps of the band
+    # ExpressLRS-type controller ("RF:RCLINK:2.4", red): its hops sit between Bluetooth's channels.
+    # 20-22 Dec 2026: no report in 4.5 h of recordings without that controller, red 98-99 % of 57 min with it.
+    rc_window_s: 10.0
   vtx:
     threshold_db: 3.0
   link:
@@ -79,6 +83,7 @@ engine:
     # ... those have to be busy without a break.
     - { key_prefixes: ["RF:LINK:2.4:", "RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND", "RF:WLINK:2.4:FULL"],
         window_s: 18.0, min_seconds: 16, min_duty: 0.3, match_mhz: 10 }
+    - { key_prefixes: ["RF:RCLINK:2.4"], window_s: 5.0, min_seconds: 3 }
     # 5.8 GHz: one very strong 3 s burst at 5886-5925 MHz (reported as a hopper for 5 s and as a
     # carrier for 1 s) sounded the buzzer.  Analog FPV video is a carrier that stays.
     - { key_prefixes: ["RF:FHSS:5.8"], window_s: 8.0, min_seconds: 6 }

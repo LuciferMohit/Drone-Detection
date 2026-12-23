@@ -35,6 +35,7 @@ engine:
     - { key_prefixes: ["RF:LINK:2.4:", "RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND"],
         window_s: 25.0, min_seconds: 22, match_mhz: 10,
         wifi_centres_mhz: [2412, 2437, 2462], wifi_within_mhz: 5, wifi_below_mhz: 35 }
+    - { key_prefixes: ["RF:RCLINK:2.4"], window_s: 5.0, min_seconds: 3 }
     # 5.8 GHz: one very strong 3 s burst at 5886-5925 MHz (reported as a hopper for 5 s and as a
     # carrier for 1 s) sounded the buzzer.  Analog FPV video is a carrier that stays.
     - { key_prefixes: ["RF:FHSS:5.8"], window_s: 8.0, min_seconds: 6 }

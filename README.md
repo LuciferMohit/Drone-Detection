@@ -124,6 +124,11 @@ Three detectors came with it (the first two also work in the normal snapshot mod
 * **Channel raster** (integrate mode only) — the centre of every hop is measured to ~0.05 MHz.
   Bluetooth sits on whole MHz; ExpressLRS sits on 2400.4 + k MHz. A hopper that agrees on a raster
   that is not whole MHz is reported as `RF:RCLINK:` — red, where a plain 2.4 GHz hopper is amber.
+  The `clean` and `crowded` profiles find the same link **without** integrate mode (`rf.fhss.rc_window_s`):
+  one hop is too blurred to tell, but over 10 s the hops of an ExpressLRS-type controller sit between
+  Bluetooth's channels. Field recordings of 20–22 Dec 2026: silent in 4.5 h without that controller, red
+  98–99 % of the time with it (one controller, close to the antenna; range not measured). The buzzer goes on for
+  about 20 s after the controller is switched off.
 
 Measured in simulation only (`scripts/sensitivity.py`, sample-level model of `hackrf_sweep`) — it is
 **not yet run on the Pi**. First test, in this order:

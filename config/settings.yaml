@@ -187,8 +187,8 @@ engine:
   # itself may be absent); drone beacons, vendor MACs and Remote ID stay strong.
   # "RF:LINK:" (5/10 MHz digital link) and "RF:WLINK:" (20/40 MHz link, or Wi-Fi) are
   # amber at home, where neighbours' Wi-Fi is everywhere; the site profiles make
-  # them red.  "RF:RCLINK:" (hopper that is not on Bluetooth's channels, integrate
-  # mode only) is never weak.
+  # them red.  "RF:RCLINK:" (hopper that is not on Bluetooth's channels; integrate
+  # mode, or rf.fhss.rc_window_s in site3.yaml) is never weak.
   weak_key_prefixes: ["RF:FHSS:", "RF:CARRIER:", "RF:BURST:", "RF:SPARSE:", "RF:LINK:", "RF:WLINK:", "WIFI:PROBE:"]
 
 alerts:

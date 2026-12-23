@@ -318,6 +318,11 @@ class DetectorEngine:
                 key = f"RF:RCLINK:{d.band}"
                 typ = "RC control link (ExpressLRS-type channel raster, not Bluetooth)"
                 label += f", channels on x.{int(round(d.details['raster_offset_mhz'] * 100)):02d} MHz"
+        elif d.kind == "RCLINK":
+            lo, hi = d.details["span_mhz"]
+            key = f"RF:RCLINK:{d.band}"
+            typ = "RC control link (ExpressLRS type, not Bluetooth)"
+            label = f"{lo:.0f}-{hi:.0f} MHz"
         elif d.kind == "CARRIER":
             key = f"RF:CARRIER:{d.band}:{int(round(d.center_mhz / 5.0) * 5)}"
             typ = "Persistent carrier (possible analog FPV)"

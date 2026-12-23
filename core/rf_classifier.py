@@ -90,6 +90,17 @@ class FHSSParams:
     raster_tolerance_mhz: float = 0.10    # hops of one link agree within this
     raster_min_hops: int = 12
     raster_min_share: float = 0.8         # share of the off-raster hops that agree
+    # RC link check for the normal (snapshot) receiver, off unless a profile sets rc_window_s.
+    # Bluetooth, mice and keyboards hop on whole MHz, ExpressLRS on 2400.4 + k MHz.  One hop is
+    # too blurred to tell (a LoRa chirp is 0.8 MHz wide), a hundred are not: the share of hops
+    # nearer to x.5 than to a whole MHz was 0.51-0.58 with an ExpressLRS-type controller on and
+    # 0.11-0.31 without, over whole recordings (field recordings, 20-22 Dec 2026).
+    rc_window_s: float = 0.0
+    rc_min_margin_db: float = 16.0        # only clean spikes, this far above the rest of their slice
+    rc_min_share: float = 0.40            # share of hops between channels ...
+    rc_min_sigma: float = 4.5             # ... and how sure: standard deviations above 0.25
+    rc_min_channels: int = 20             # on this many different 1 MHz channels
+    rc_max_per_channel: int = 4           # more hops than this on one channel count as this many
 
 
 @dataclass
@@ -475,6 +486,7 @@ class BandClassifier:
         self._narrow_hist: deque[np.ndarray] = deque(maxlen=fhss.stationary_window_sweeps)
         self._wifi_masks: list[tuple[float, float, float]] = []  # (lo, hi, expires)
         self._slice: Optional[np.ndarray] = None     # capture-slice index per bin (lazy)
+        self._rc_hops: deque[tuple[float, float]] = deque()      # (t, measured centre)
         # VTX state
         self._tracks: list[_VTXTrack] = []
 
@@ -501,6 +513,10 @@ class BandClassifier:
             det = self._fhss(frame, p, fhss_mask)
             if det:
                 out.append(det)
+            if self.fp.rc_window_s > 0:
+                det = self._rc_link(frame)
+                if det:
+                    out.append(det)
         if self.band.vtx:
             out.extend(self._vtx(frame, p, vtx_mask))
 
@@ -932,6 +948,35 @@ class BandClassifier:
             timestamp=t,
             details=details,
         )
+
+    def _rc_link(self, frame: SweepFrame) -> Optional[RFDetection]:
+        """A hopper whose channels do not sit on whole MHz, so not Bluetooth (see FHSSParams)."""
+        fp, now, hops = self.fp, frame.timestamp, self._rc_hops
+        hops.extend((now, mhz) for mhz, margin in frame.spikes
+                    if margin >= fp.rc_min_margin_db and self.band.start_mhz <= mhz < self.band.stop_mhz)
+        while hops and hops[0][0] < now - fp.rc_window_s:
+            hops.popleft()
+        if len(hops) < fp.rc_min_channels:
+            return None
+        mhz = np.array([h[1] for h in hops])
+        channel = np.floor(mhz + 0.5).astype(int)
+        between = np.abs(mhz - channel) > 0.25
+        if np.unique(channel[between]).size < fp.rc_min_channels:
+            return None
+        # A steady signal on one frequency must not outvote the hops: cap what a channel adds.
+        _, idx, count = np.unique(channel, return_inverse=True, return_counts=True)
+        weight = np.minimum(1.0, fp.rc_max_per_channel / count[idx])
+        n = float(weight.sum())
+        share = float(weight[between].sum()) / n
+        sigma = (share - 0.25) * np.sqrt(n / (0.25 * 0.75))
+        if share < fp.rc_min_share or sigma < fp.rc_min_sigma:
+            return None
+        lo, hi = float(mhz[between].min()), float(mhz[between].max())
+        ok = np.isfinite(frame.powers_dbm)
+        return RFDetection(kind="RCLINK", band=self.band.name, center_mhz=(lo + hi) / 2, bandwidth_mhz=hi - lo,
+                           peak_dbm=float(np.max(frame.powers_dbm[ok])) if ok.any() else float("nan"), timestamp=now,
+                           details={"span_mhz": [round(lo, 1), round(hi, 1)], "hops_in_window": len(hops),
+                                    "off_channel_share": round(share, 2), "sigma": round(float(sigma), 1)})
 
     def _hop_centre(self, p: np.ndarray, s: int, e: int) -> float:
         """Power-weighted centre of a hop (MHz), from its bins and one neighbour each
