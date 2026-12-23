@@ -305,7 +305,7 @@ async function poll(){
  lastOk=Date.now();S=s;
  $('banner').className=cls(s.state);$('state').textContent=s.state;$('sub').textContent=subline(s);
  $('clk').textContent=s.clock||'-';
- const P=s.policy||{};pill($('prof'),P.profile==='site'?'site':'',(P.profile||'-').toUpperCase()+' PROFILE');
+ const P=s.policy||{};pill($('prof'),P.profile==='site'?'site':'',(P.name||P.profile||'-').toUpperCase()+' PROFILE');
  const names={hopper:'frequency hoppers',analog_carrier:'analog video carrier',wideband_video:'wideband 5.8 GHz video',drone_wifi:'drone Wi-Fi / Remote ID',wifi_probe:'phones searching for a drone network'};
  const red=Object.keys(names).filter(k=>P[k]==='red').map(k=>names[k]),am=Object.keys(names).filter(k=>P[k]==='amber').map(k=>names[k]);
  $('policy').innerHTML='Buzzer sounds for: <b>'+esc(red.join(', ')||'nothing')+'</b>'+(am.length?' · amber only (silent): '+esc(am.join(', ')):'');

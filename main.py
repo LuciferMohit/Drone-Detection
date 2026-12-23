@@ -187,6 +187,7 @@ class App:
             rec_dir = resolve_path(str(cfg["rf"].get("record_raw_dir", "recordings")))
             self.wifi_recorder = WiFiFrameRecorder(
                 rec_dir, max_total_mb=float(cfg["wifi"].get("record_max_total_mb", 512)))
+        self.profile_name = str(cfg.get("profile_name") or "")
         self._marks_lock = threading.Lock()
         self.log_dir = resolve_path(str(log.get("directory", "logs")))
         from core.downloads import RecordingDownloads
@@ -504,7 +505,7 @@ class App:
         weak = self.engine.weak_key_prefixes
         def lvl(key: str) -> str:
             return "amber" if key.startswith(weak) else "red"
-        return {"profile": "site" if lvl("RF:FHSS:x") == "red" else "home",
+        return {"profile": "site" if lvl("RF:FHSS:x") == "red" else "home", "name": self.profile_name,
                 "hopper": lvl("RF:FHSS:x"), "analog_carrier": lvl("RF:CARRIER:x"),
                 "wideband_video": lvl("RF:VTX:x"), "digital_link": lvl("RF:BURST:x"),
                 "drone_wifi": lvl("WIFI:aa"),

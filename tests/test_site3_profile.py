@@ -45,9 +45,9 @@ def test_wide_block_rule_is_off_everywhere_else():
         assert "wide_low_min_rate" not in (_cfg("pi.yaml", prof)["rf"].get("link") or {})
 
 
-def test_busy_wifi_type_video_link_on_2g4_is_red_only_in_site3():
-    on = sensitivity.run("snapshot", "video24", 20.0, seconds=34.0, overlays=["config/site3.yaml"])
-    assert on["first_red_s"] is not None and on["first_red_s"] < 20 and "RF:WLINK:2.4" in on["keys"], on   # ~5 s + engine.persist
+def test_wide_2g4_link_is_reported_only_in_site3_and_amber_on_a_wifi_channel():
+    on = sensitivity.run("snapshot", "video24", 20.0, seconds=34.0, overlays=["config/site3.yaml", "config/crowded.yaml"])
+    assert "RF:WLINK:2.4" in on["keys"] and on["first_red_s"] is None, on     # 18 MHz wide at 2461 MHz: like Wi-Fi channel 11
     off = sensitivity.run("snapshot", "video24", 20.0, seconds=34.0)
     assert off["first_red_s"] is None and "RF:WLINK:2.4" not in off["keys"], off
     quiet = sensitivity.run("snapshot", "noise24", seconds=34.0, overlays=["config/site3.yaml"])
@@ -57,7 +57,7 @@ def test_busy_wifi_type_video_link_on_2g4_is_red_only_in_site3():
 def test_link_that_changes_channel_keeps_the_alarm_on_in_site3():
     assert LinkParams().band_fill_min == 0.0                      # off unless a profile asks for it
     assert _cfg("pi.yaml", "site3.yaml")["rf"]["link"]["band_fill_min"] >= 0.4
-    on = sensitivity.run("snapshot", "hop24", 20.0, seconds=60.0, overlays=["config/site3.yaml"])
+    on = sensitivity.run("snapshot", "hop24", 20.0, seconds=60.0, overlays=["config/site3.yaml", "config/crowded.yaml"])
     assert on["first_red_s"] is not None and on["first_red_s"] < 20 and on["red_share"] >= 0.6, on   # ~10 s + 5 of 8 s
 
 
@@ -69,15 +69,18 @@ class _Sink:
     def on_clear(self): self.calls.append("clear")
 
 
-def _engine():
-    eng = build_engine(_cfg("pi.yaml", "site3.yaml"), build_bands(_cfg("pi.yaml", "site3.yaml")))
+CLEAN, CROWDED = ("pi.yaml", "site3.yaml"), ("pi.yaml", "site3.yaml", "crowded.yaml")
+
+
+def _engine(profile=CROWDED):
+    eng = build_engine(_cfg(*profile), build_bands(_cfg(*profile)))
     eng.start()
     sink = _Sink()
     eng.sinks.append(sink)
     return eng, sink
 
 
-def _feed(eng, seconds, start, centre=2437.0, fill=None, duty=0.15, width=20.0):
+def _feed(eng, seconds, start, centre=2449.5, fill=None, duty=0.15, width=20.0):
     """One 2.4 GHz link report per second at the given seconds after ``start``."""
     last = 0
     for s in seconds:
@@ -103,7 +106,7 @@ def test_2g4_block_that_lasts_is_red_once_and_stays_red():
     _feed(eng, range(0, 11), 1_000_000.0)
     assert "red" not in sink.calls
     # ... also when its centre wanders into another 5 MHz key
-    _feed(eng, range(0, 40), 1_000_011.0, centre=2443.0)
+    _feed(eng, range(0, 40), 1_000_011.0, centre=2455.5)
     assert sink.calls.count("red") >= 1 and "downgrade" not in sink.calls and "clear" not in sink.calls
     assert eng.state == STATE_ALERT
     eng.tick(1_000_075.0)
@@ -138,17 +141,17 @@ def test_whole_band_seen_now_and_then_is_silent_in_site3():
 def test_wifi_on_several_channels_does_not_add_up_to_one_lasting_link():
     eng, sink = _engine()
     for s in range(60):                              # some channel is busy every second, none of them all the time
-        _feed(eng, [0], 1_000_000.0 + s, centre=(2412.5, 2437.0, 2465.8)[s % 3], duty=0.3)
+        _feed(eng, [0], 1_000_000.0 + s, centre=(2420.0, 2446.0, 2470.0)[s % 3], duty=0.3)
     assert "amber" in sink.calls and "red" not in sink.calls, sink.calls
 
 
 def test_a_lasting_link_does_not_turn_other_channels_red():
     eng, _ = _engine()
     for s in range(30):
-        _feed(eng, [0], 1_000_000.0 + s, centre=2437.0, duty=0.3)
+        _feed(eng, [0], 1_000_000.0 + s, centre=2449.5, duty=0.3)
     _feed(eng, [0], 1_000_029.5, centre=2470.0, duty=0.14)
     by = {k: eng.is_weak(e) for k, e in eng.active.items()}
-    assert by == {"RF:WLINK:2.4:2435": False, "RF:WLINK:2.4:2470": True}
+    assert by == {"RF:WLINK:2.4:2450": False, "RF:WLINK:2.4:2470": True}
 
 
 def test_confirmed_alarm_is_logged_as_confirmed(tmp_path):
@@ -176,7 +179,7 @@ def test_busy_block_is_confirmed_sooner_than_a_thin_one():
 
 
 def test_dji_type_link_on_2g4_still_sounds_in_site3():
-    r = sensitivity.run("snapshot", "dji24", 20.0, seconds=50.0, overlays=["config/site3.yaml"])
+    r = sensitivity.run("snapshot", "dji24", 20.0, seconds=50.0, overlays=["config/site3.yaml", "config/crowded.yaml"])
     assert r["first_red_s"] is not None and r["first_red_s"] < 32, r
 
 
@@ -200,3 +203,44 @@ def test_whole_band_at_once_is_not_taken_for_a_link():
         eng.process_sweep(SweepFrame(band=band, timestamp=t, powers_dbm=p))
     assert "RF:WLINK:2.4:FULL" in keys and "RF:WLINK:2.4:BAND" not in keys, keys
     assert "red" not in sink.calls
+
+
+def test_ordinary_wifi_channels_stay_amber_but_wider_or_other_places_do_not():
+    def red(centre, width):
+        eng, sink = _engine()
+        for s in range(40):
+            _feed(eng, [0], 1_000_000.0 + s, centre=centre, width=width, duty=0.5)
+        assert "amber" in sink.calls
+        return "red" in sink.calls
+    # Living area, 22 Dec 2026, no drone: 2412 / 2433-2437 / 2461 MHz, up to 28 MHz wide.
+    assert not any(red(c, w) for c, w in ((2412.0, 19.0), (2433.0, 27.0), (2437.0, 20.0), (2461.0, 18.0)))
+    # ideaForge on one channel, and a 20 MHz link between the Wi-Fi channels.
+    assert red(2460.0, 40.0) and red(2420.0, 40.0) and red(2472.0, 26.0) and red(2449.5, 20.0)
+
+
+def test_clean_profile_is_quicker_and_crowded_is_the_same_apart_from_the_waiting_rules():
+    clean, crowded = _cfg(*CLEAN), _cfg(*CROWDED)
+    assert (clean.pop("profile_name"), crowded.pop("profile_name")) == ("clean area", "crowded area")
+    a, b = clean["engine"].pop("persist"), crowded["engine"].pop("persist")
+    assert a != b and clean == crowded
+    assert [r for r in a if "5.8" in r["key_prefixes"][0]] == [r for r in b if "5.8" in r["key_prefixes"][0]]
+
+    def first_red(profile, **kw):
+        eng, sink = _engine(profile)
+        for s in range(40):
+            _feed(eng, [0], 1_000_000.0 + s, **kw)
+            if "red" in sink.calls:
+                return s
+    for kw, clean_s, crowded_s in (
+            (dict(fill=0.55, duty=0.3), 0, 7),                         # ideaForge changing channel, weak
+            (dict(centre=2460.0, width=40.0, duty=0.4), 2, 3),         # ideaForge on one channel
+            (dict(centre=2449.5, width=9.0, duty=0.19), 14, 21),       # DJI-type link
+            (dict(centre=2437.0, width=20.0, duty=0.35), 15, None),    # 20 MHz video on a Wi-Fi channel
+            (dict(centre=2437.0, width=20.0, duty=0.2), None, None)):  # ordinary Wi-Fi
+        assert (first_red(CLEAN, **kw), first_red(CROWDED, **kw)) == (clean_s, crowded_s), kw
+
+
+def test_hotspot_bursts_are_silent_in_the_clean_profile_too():
+    eng, sink = _engine(CLEAN)
+    _feed(eng, [0, *range(43, 50), 65, 74, 75, 76, 77, 156, 157, 177, 181, 182], 1_000_000.0, centre=2437.0)
+    assert "amber" in sink.calls and "red" not in sink.calls, sink.calls

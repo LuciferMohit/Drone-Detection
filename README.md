@@ -69,7 +69,8 @@ Only use it where no Bluetooth or other 2.4 GHz gadget is in range — those wil
 ```bash
 sudo bash deploy/pi/use_profile.sh site            # 2.4 + 5.8 GHz, recording on (2.4 GHz hopper = amber)
 sudo bash deploy/pi/use_profile.sh site5g          # 5.1 + 5.8 GHz, Wi-Fi adapter on 2.4 GHz
-sudo bash deploy/pi/use_profile.sh site3           # 2.4 + 5.8 GHz together, 5.1 GHz can be switched on (see below)
+sudo bash deploy/pi/use_profile.sh clean           # open field: 2.4 + 5.8 GHz, quickest detection (config/site3.yaml, see below)
+sudo bash deploy/pi/use_profile.sh crowded         # near phones / Wi-Fi: same, but signals must last longer (adds config/crowded.yaml)
 sudo bash deploy/pi/use_profile.sh site combined   # same bands, ONE never-stopping hackrf_sweep (no blind time)
 sudo bash deploy/pi/use_profile.sh home
 ```
@@ -85,7 +86,8 @@ off. On the recordings of 20-21 Dec it fired twice: on the midday 10 MHz link an
 busy signal at 2452-2472 MHz (20 Dec, 14:04-14:10). On the hunt recording of the drone itself it is
 red 5-6 s after calibration. `site3` always uses the combined sweep (band by band, 2.4 GHz gets too
 few sweeps for this rule). Single 2.4 GHz blocks and the whole-band signal are amber until they last
-(`engine.persist`). **5.1 GHz is switched off** since 22 Dec 2026 (`enabled: false` in the profile): the
+(`engine.persist`); `crowded` only replaces those waiting rules. The dashboard shows which of the two is
+running. **5.1 GHz is switched off** since 22 Dec 2026 (`enabled: false` in the profile): the
 Sanjay link cannot be seen until that word is removed.
 
 To find where an unknown drone transmits (the HackRF is used by this script alone):

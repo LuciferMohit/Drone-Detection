@@ -1,0 +1,41 @@
+# CROWDED AREA: phones, hotspots and routers near the antenna (camp, houses, office).
+# Stacks on site3.yaml and only replaces the rules for how long a signal must last before the
+# buzzer sounds:   sudo bash deploy/pi/use_profile.sh crowded
+#
+# Living area, 22 Dec 2026, 2 h without a drone (2.4 GHz busy up to 33 % of the time): 118 s of
+# buzzer instead of 786 s with the rules before it.  The price, compared with the clean profile:
+# ideaForge sounds ~4 s later (much later when it is weak), and a 20 MHz wide link on exactly
+# Wi-Fi channel 1, 6 or 11 only shows amber.
+
+profile_name: crowded area
+
+engine:
+  persist:
+    # A single block on 2.4 GHz.  Field, 22 Dec 2026, no drone: hotspot traffic gave such blocks,
+    # busy in 9-24 % of the sweeps, for up to 19 of 20 seconds, and each one sounded the buzzer.
+    # A busier block is confirmed sooner; a DJI-type link (~19 %) needs the longer rule.
+    # match_mhz: each place in the band counts for itself.  Living area, 22 Dec 2026: short Wi-Fi
+    # signals on several channels had added up to one that "lasts" and all of them went red.
+    # wifi_*: a block of ordinary Wi-Fi width on Wi-Fi channel 1, 6 or 11 stays amber.  Living area,
+    # 22 Dec 2026, 2 hours without a drone: these gave ~650 of 786 s of buzzer.  The price: a drone
+    # whose 20 MHz link sits on exactly these channels is amber too (a Wi-Fi drone such as the
+    # Tello is still found by name by the Wi-Fi adapter).
+    # The ideaForge link is reported by the whole-band rule instead ("...:BAND"): in 93 % of the
+    # seconds with the drone on, filling 54-84 % of the band (median 69 %).  Busy Wi-Fi gives it
+    # now and then, at 51-59 %.  A less full band (a drone further away) needs the longer rule.
+    - { key_prefixes: ["RF:WLINK:2.4:BAND"], window_s: 8.0, min_seconds: 5, min_fill: 0.6 }
+    - { key_prefixes: ["RF:WLINK:2.4:BAND"], window_s: 10.0, min_seconds: 8, min_fill: 0.55 }
+    # The ideaForge link staying on one channel: 40 MHz wide, busy in 36-49 % (hunt capture,
+    # 22 Dec 2026).  Busy Wi-Fi without a drone: 17-33 MHz wide, it needs the longer rules.
+    - { key_prefixes: ["RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND", "RF:WLINK:2.4:FULL"],
+        window_s: 6.0, min_seconds: 4, min_duty: 0.35, min_width_mhz: 35, match_mhz: 10 }
+    - { key_prefixes: ["RF:LINK:2.4:", "RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND"],
+        window_s: 15.0, min_seconds: 12, min_duty: 0.25, match_mhz: 10,
+        wifi_centres_mhz: [2412, 2437, 2462], wifi_within_mhz: 5, wifi_below_mhz: 35 }
+    - { key_prefixes: ["RF:LINK:2.4:", "RF:WLINK:2.4:"], except_keys: ["RF:WLINK:2.4:BAND"],
+        window_s: 25.0, min_seconds: 22, match_mhz: 10,
+        wifi_centres_mhz: [2412, 2437, 2462], wifi_within_mhz: 5, wifi_below_mhz: 35 }
+    # 5.8 GHz: one very strong 3 s burst at 5886-5925 MHz (reported as a hopper for 5 s and as a
+    # carrier for 1 s) sounded the buzzer.  Analog FPV video is a carrier that stays.
+    - { key_prefixes: ["RF:FHSS:5.8"], window_s: 8.0, min_seconds: 6 }
+    - { key_prefixes: ["RF:CARRIER:5.8:"], window_s: 8.0, min_seconds: 3 }

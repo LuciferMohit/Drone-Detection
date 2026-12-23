@@ -79,7 +79,9 @@ class _PersistGroup:
     """Detections that stay amber until they were seen in ``min_seconds`` of the last
     ``window_s`` seconds (sightings below ``min_duty``, ``min_width_mhz`` or ``min_fill`` do not
     count); then they are red until lost.  With ``match_mhz`` only sightings within that distance count together, so several
-    short signals on different channels do not add up to one that lasts."""
+    short signals on different channels do not add up to one that lasts.  A block that looks
+    like ordinary Wi-Fi never counts: narrower than ``wifi_below_mhz`` and centred within
+    ``wifi_within_mhz`` of one of ``wifi_centres_mhz``."""
 
     def __init__(self, cfg: dict[str, Any]):
         self.prefixes = tuple(cfg["key_prefixes"])
@@ -89,6 +91,9 @@ class _PersistGroup:
         self.least = {"duty_cycle": float(cfg.get("min_duty", 0.0)), "width_mhz": float(cfg.get("min_width_mhz", 0.0)),
                       "band_fill": float(cfg.get("min_fill", 0.0))}
         self.match_mhz = float(cfg["match_mhz"]) if cfg.get("match_mhz") else None
+        self.wifi_centres = tuple(float(c) for c in cfg.get("wifi_centres_mhz") or ())
+        self.wifi_within = float(cfg.get("wifi_within_mhz", 5.0))
+        self.wifi_below = float(cfg.get("wifi_below_mhz", 35.0))
         self._seen: deque[tuple[int, float]] = deque()      # (whole second, centre) of each sighting
         self._ok: dict[str, float] = {}                     # confirmed key -> centre it was confirmed at
 
@@ -102,9 +107,16 @@ class _PersistGroup:
     def _near(self, a: float, b: float) -> bool:
         return self.match_mhz is None or abs(a - b) <= self.match_mhz
 
+    def _like_wifi(self, ev: DetectionEvent) -> bool:
+        centre = float(ev.details.get("center_mhz") or 0.0)
+        return (float(ev.details.get("width_mhz") or 0.0) < self.wifi_below
+                and any(abs(centre - c) <= self.wifi_within for c in self.wifi_centres))
+
     def _origin(self, ev: DetectionEvent) -> Optional[float]:
         if ev.key in self._ok:
             return self._ok[ev.key]
+        if self._like_wifi(ev):
+            return None
         centre = float(ev.details.get("center_mhz") or 0.0)
         return next((c for c in self._ok.values() if self._near(c, centre)), None)
 
@@ -120,7 +132,7 @@ class _PersistGroup:
         origin = self._origin(ev)
         if origin is not None:
             self._ok[ev.key] = origin                       # the same signal under a neighbouring key
-        if any(float(ev.details.get(k) or 0.0) < v for k, v in self.least.items() if v):
+        if any(float(ev.details.get(k) or 0.0) < v for k, v in self.least.items() if v) or self._like_wifi(ev):
             return False
         t, centre = int(ev.last_seen), float(ev.details.get("center_mhz") or 0.0)
         if (t, centre) not in self._seen:
